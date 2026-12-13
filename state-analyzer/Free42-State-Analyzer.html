@@ -295,7 +295,7 @@ section.tab:not(#tab-deps){padding-right:302px}
   <button id="newstate" type="button">New empty state</button>
   <button id="download" type="button" title="Write the current state (including any copy/move/delete edits) as a .f42 file">Download state (.f42)</button>
   <button id="export" type="button">Export analysis (JSON)</button>
-  <div id="drop" class="drop">Or drop one or more state files (<code>*.f42</code>) anywhere on this page</div>
+  <div id="drop" class="drop">Or drop state files (<code>*.f42</code>) or program files (<code>*.raw</code>, <code>*.txt</code>) anywhere on this page</div>
   <div id="loaderr"></div>
   <div id="notice"></div>
   <div id="states" class="states"></div>
@@ -612,6 +612,7 @@ function decodeStream(r, nprogs) {
       xs.buf = [];
     }
   }
+  if (r.allowTail && cur.instrs.length) { cur.end = r.pos; cur.endOff = r.pos; cur.noEnd = true; programs.push(cur); }
   return programs;
 }
 
@@ -1425,6 +1426,224 @@ function applyTransfer(srcA, dstA, items, actions, move) {
   return removed;
 }
 
+
+/* ------------------------------------------------------ program files (.raw / .txt) */
+/** Raw bytes of program i of a state (HP-42S raw format, ending with END — identical to what a .raw file holds). */
+function progBytes(S, p) { return p.raw || S.u8.slice(p.start, p.end); }
+/** Concatenated raw bytes of the given programs. */
+function exportRaw(S, idxs) { return cat(idxs.map(i => progBytes(S, S.progs[i]))); }
+/** Plain-text listing of the given programs (one instruction per line, same wording as the disassembly). */
+function exportText(A, idxs) {
+  const out = [];
+  for (const i of idxs) {
+    const p = A.programs[i]; const pad = n => String(n).padStart(2, '0');
+    out.push(pad(0) + ' { ' + p.size + '-Byte Prgm }');
+    for (const ins of p.instrs) out.push(pad(ins.line) + ' ' + ins.text.replace(/\n/g, '[LF]'));
+    out.push(pad(p.instrs.length + 1) + ' .END.');
+    out.push('');
+  }
+  return out.join('\n');
+}
+/** Build a throw-away state (cloned from the template's settings) that holds exactly the programs of a .raw file,
+ *  so that the normal transfer machinery can import them. */
+function rawToState(templateBuf, rawBuf) {
+  const u8 = new Uint8Array(rawBuf);
+  const r = new Reader(u8.slice().buffer); r.allowTail = true;
+  const progs = decodeStream(r, Infinity);
+  const real = progs.filter(p => p.instrs.length || !p.noEnd);
+  if (!real.length) throw new Error('No programs found in this file (is it really a .raw program file?)');
+  const S = emptyState(templateBuf);
+  const END = [0xC0, 0x00, 0x0D];
+  const raw = u8.slice();
+  S.progs = real.map(p => ({ instrs: p.instrs, nulls: p.nulls, raw: p.noEnd ? cat([raw.subarray(p.start, p.end), new Uint8Array(END)]) : raw.slice(p.start, p.end),
+    endBytes3: p.noEnd ? 3 : p.end - p.endOff, start: 0, end: 0, endOff: 0 }));
+  S.progs.push({ instrs: [], nulls: 0, raw: new Uint8Array(END), start: 0, end: 3, endOff: 0 });
+  S.locked = S.progs.map(() => false); S.currentPrgm = 0;
+  relayout(S);
+  S.importCount = real.length; S.importTail = progs.some(p => p.noEnd);
+  return S;
+}
+
+
+/* ------------------------------------------------------ text assembler (.txt -> raw bytecode) */
+/* The inverse of decodeStream()/insText(): turns a listing in the notation of the disassembly into HP-42S raw
+ * program bytes. The byte layouts follow Free42's export_hp42s() (core_main.cc). */
+const UNI2HP = new Map();
+for (let c = 0; c < 128; c++) { const ch = hpch(c); if (!UNI2HP.has(ch)) UNI2HP.set(ch, c); }
+UNI2HP.set('μ', 17); UNI2HP.set('↑', 94); UNI2HP.set('├', 127); UNI2HP.set('▒', 4);
+const symIdx = new Map(); CMDS.forEach((c, i) => { if (!symIdx.has(c.sym)) symIdx.set(c.sym, i); });
+const SCODE = new Map(), INDCODE = new Map();
+for (let b = 0; b < T.hp42ext.length; b++) { const e = T.hp42ext[b]; if (!e) continue; if (e[1] === 0 && !SCODE.has(e[0])) SCODE.set(e[0], b); else if (e[1] === 1 && !INDCODE.has(e[0])) INDCODE.set(e[0], b); }
+const normName = s => s.toUpperCase().replace(/SIGMA/g, 'Σ').replace(/÷/g, '/').replace(/×/g, '*').replace(/↑/g, '^').replace(/↓/g, 'V').replace(/→/g, '->').replace(/←/g, '<-')
+  .replace(/≤/g, '<=').replace(/≥/g, '>=').replace(/≠|!=/g, '#').replace(/π/g, 'PI').replace(/[►▸▶▷◆◇]/g, '');
+const NAMEIDX = new Map();
+CMDS.forEach((c, i) => { if (!c.name.length || (c.flags & 0x44)) return; const n = normName(hpstr(c.name)); if (!NAMEIDX.has(n)) NAMEIDX.set(n, i); });
+for (const [a, b] of [['RDN', 'R↓'], ['RUP', 'R↑'], ['CHS', '+/-'], ['SWAP', 'X<>Y'], ['SQRT', '√X'], ['LSTX', 'LASTX'], ['STOX', 'STO×'], ['RCLX', 'RCL×']]) { const k = NAMEIDX.get(normName(b)); if (k !== undefined && !NAMEIDX.has(normName(a))) NAMEIDX.set(normName(a), k); }
+const SY = n => symIdx.get(n);
+const STKB = { T: 0x70, Z: 0x71, Y: 0x72, X: 0x73, L: 0x74 };
+
+function asmStr(s, max, what) {
+  const out = [];
+  for (let i = 0; i < s.length; i++) {
+    if (s.startsWith('[LF]', i)) { out.push(10); i += 3; continue; }
+    const m = /^\\x([0-9a-fA-F]{2})/.exec(s.slice(i)); if (m) { out.push(parseInt(m[1], 16)); i += 3; continue; }
+    const b = UNI2HP.get(s[i]); if (b === undefined) throw 'Character “' + s[i] + '” is not in the HP-42S character set';
+    out.push(b);
+  }
+  if (max !== undefined && out.length > max) throw (what || 'String') + ' is too long (' + out.length + ' characters, at most ' + max + ')';
+  return out;
+}
+function asmArg(s) {
+  s = s.trim(); if (!s) return null;
+  let ind = false, m;
+  if ((m = /^IND\s+(.*)$/i.exec(s))) { ind = true; s = m[1].trim(); }
+  if (s[0] === '"') { if (s.length < 2 || s[s.length - 1] !== '"') throw 'Unterminated string'; return { t: 'str', v: s.slice(1, -1), ind }; }
+  if ((m = /^ST\s*([XYZTL])$/i.exec(s))) return { t: 'stk', v: m[1].toUpperCase(), ind };
+  if (/^\d+$/.test(s)) return { t: 'num', v: +s, ind };
+  if (/^[A-Ja-e]$/.test(s)) { if (ind) throw 'A local label cannot be indirect'; return { t: 'lbl', v: s, ind }; }
+  throw 'Cannot read the argument “' + s + '”';
+}
+function asmSuffix(a, allowLbl) {
+  const i = a.ind ? 0x80 : 0;
+  if (a.t === 'num') { if (a.v > 127) throw 'Number out of range (' + a.v + ')'; return i + a.v; }
+  if (a.t === 'stk') return i + STKB[a.v];
+  if (a.t === 'lbl') { if (!allowLbl) throw 'A local label is not allowed here'; return a.v <= 'J' ? a.v.charCodeAt(0) - 65 + 0x66 : a.v.charCodeAt(0) - 97 + 0x7b; }
+  throw 'A name is not allowed here';
+}
+const NUMTXT = /^-?(\d+[.,]?\d*|[.,]\d+)?([ᴇEe]-?\d*)?$/;
+function asmNumber(s) {
+  if (!NUMTXT.test(s) || !/[\dᴇ]/.test(s)) return null;
+  const b = []; for (const ch of s) b.push(ch === '.' || ch === ',' ? 0x1a : /[ᴇEe]/.test(ch) ? 0x1b : ch === '-' ? 0x1c : 0x10 + (+ch));
+  b.push(0); return b;
+}
+const ARGKIND = { NONE: 0, NUM9: 4, NUM11: 5, NUM99: 6, NAMED: 3, PRGM: 12, RVAR: 13, MAT: 14 };
+/** One instruction -> bytes. Throws a message string. */
+function asmLine(s) {
+  s = s.trim(); let m;
+  if (/^\.?END\.?$/i.test(s)) return { bytes: [0xc0, 0x00, 0x0d], end: true };
+  if ((m = /^(?:⊢|├|\|-)?"(.*)"$/.exec(s)) && /^(?:⊢|├|\|-)?"/.test(s)) {
+    const app = !s.startsWith('"'); const b = [...(app ? [127] : []), ...asmStr(m[1])];
+    if (b.length > 15) throw 'String is too long (' + b.length + ' characters, at most 15)';
+    return { bytes: [0xf0 + b.length, ...b] };
+  }
+  const num = asmNumber(s); if (num) return { bytes: num };
+  if ((m = /^KEY\s*(\d)\s*(⇧|\^|SHIFT)?\s+(GTO|XEQ)\s+(.+)$/i.exec(s))) {
+    const d = +m[1], shift = !!m[2], g = m[3].toUpperCase() === 'GTO';
+    if (d < 1 || d > (shift ? 6 : 9)) throw shift ? 'Shifted keys are 1–6' : 'Keys are 1–9';
+    const a = asmArg(m[4]); const keynum = (shift ? 9 : 0) + d;
+    if (a.t === 'str') { const b = asmStr(a.v, 13, 'Name'); if (!b.length) throw 'Empty name'; return { bytes: [0xf2 + b.length, (g ? 0xc3 : 0xc2) + (a.ind ? 8 : 0), keynum, ...b] }; }
+    return { bytes: [0xf3, g ? 0xe3 : 0xe2, keynum, asmSuffix(a, true)] };
+  }
+  if ((m = /^ASSIGN\s+"(.*)"\s+TO\s+(n|-|⇧)?\s*(\d+)$/i.exec(s))) {
+    const n = +m[3], shift = !!m[2]; if (n < 1 || n > 18) throw 'ASSIGN key must be 01–18';
+    const b = asmStr(m[1], 13, 'Name'); if (!b.length) throw 'Empty name';
+    return { bytes: [0xf2 + b.length, 0xc0, ...b, (shift ? 18 : 0) + n - 1] };
+  }
+  if ((m = /^XROM\s+(\d+)\s*,\s*(\d+)$/i.exec(s))) {
+    const a = +m[1], b = +m[2]; if (a > 31 || b > 63) throw 'XROM numbers out of range (0–31, 0–63)';
+    const v = (a << 6) | b; return { bytes: [0xa0 + ((v >> 8) & 7), v & 255] };
+  }
+  if ((m = /^XROM\s+"(.*)"$/i.exec(s))) { const b = asmStr(m[1], 15, 'Name'); return { bytes: [0xf0 + b.length, ...b] }; }
+  if ((m = /^SIZE\s+(\d+)$/i.exec(s))) { const n = +m[1]; if (n > 9999) throw 'SIZE out of range'; return { bytes: [0xf3, 0xf7, n >> 8, n & 255] }; }
+  if ((m = /^XSTR\s+"(.*)"$/i.exec(s))) {
+    const b = asmStr(m[1]); if (!b.length) return { bytes: [0xf2, 0xa7, 0x41] };
+    const out = []; for (let i = 0; i < b.length; i += 13) { const ch = b.slice(i, i + 13); out.push(0xf2 + ch.length, 0xa7, i + 13 < b.length ? 0x49 : 0x41, ...ch); }
+    return { bytes: out };
+  }
+  m = /^(\S+)\s*(.*)$/.exec(s);
+  let name = m[1], rest = m[2];
+  const ar = /^([-+×÷*\/xX])\s+(\S.*)$/.exec(rest);
+  if (ar && /^(STO|RCL)$/i.test(name)) { name += ar[1]; rest = ar[2]; }
+  const cmd = NAMEIDX.get(normName(name));
+  if (cmd === undefined) throw 'Unknown instruction “' + name + '”';
+  const C0 = CMDS[cmd], sym0 = C0.sym; const a = asmArg(rest);
+  const need = () => { if (!a) throw sym0 + ' needs an argument'; };
+  if (cmd === SY('LBL')) {
+    need(); if (a.ind) throw 'LBL cannot be indirect';
+    if (a.t === 'str') { const b = asmStr(a.v, 14, 'Label'); if (!b.length) throw 'Empty label'; return { bytes: [0xc0, 0x00, 0xf1 + b.length, 0x00, ...b] }; }
+    if (a.t === 'num' && a.v <= 14) return { bytes: [0x01 + a.v] };
+    if (a.t === 'stk') throw 'LBL cannot take a stack register';
+    return { bytes: [0xcf, asmSuffix(a, true)] };
+  }
+  if (cmd === SY('GTO') || cmd === SY('XEQ')) {
+    need(); const x = cmd === SY('XEQ');
+    if (a.t === 'str' && !a.ind) { const b = asmStr(a.v, 14, 'Label'); if (!b.length) throw 'Empty label'; return { bytes: [x ? 0x1e : 0x1d, 0xf0 + b.length, ...b] }; }
+    if (a.t === 'str') { const ic = INDCODE.get(cmd); const b = asmStr(a.v, 14, 'Name'); if (!b.length) throw 'Empty name'; return { bytes: [0xf0 + b.length + 1, ic, ...b] }; }
+    if (a.ind) return { bytes: x ? [0xae, asmSuffix(a, false)] : [0xae, asmSuffix({ ...a, ind: false }, false)] };
+    if (!x && a.t === 'num' && a.v <= 14) return { bytes: [0xb1 + a.v, 0x00] };
+    return { bytes: [x ? 0xe0 : 0xd0, 0x00, asmSuffix(a, true)] };
+  }
+  if (cmd === SY('STO') || cmd === SY('RCL')) {
+    need(); const sto = cmd === SY('STO');
+    if (a.t === 'num' && !a.ind && a.v <= 15) return { bytes: [(sto ? 0x30 : 0x20) + a.v] };
+  }
+  if (cmd === SY('FIX') || cmd === SY('SCI') || cmd === SY('ENG')) {
+    need(); if (a.t === 'num' && !a.ind && a.v >= 10) { if (a.v > 11) throw sym0 + ' needs 0–11'; return { bytes: [0xf1, { FIX: 0xd5, SCI: 0xd6, ENG: 0xd7 }[sym0] + (a.v === 11 ? 0x10 : 0)] }; }
+  }
+  if (sym0 === 'END' || sym0 === 'NUMBER' || sym0 === 'STRING' || sym0 === 'SIZE' || sym0 === 'XSTR' || sym0 === 'XROM' || /^(KEY|ASGN)/.test(sym0))
+    throw 'Cannot read this ' + sym0 + ' instruction (see the notation used by the disassembly)';
+  /* normal commands */
+  const kind = C0.arg;
+  if (kind === ARGKIND.NONE) { if (a) throw sym0 + ' takes no argument'; }
+  else {
+    need();
+    if (kind === ARGKIND.NUM9 && !a.ind && a.t === 'num' && a.v > 9) throw sym0 + ' needs 0–9';
+    if (kind === ARGKIND.NUM11 && !a.ind && a.t === 'num' && a.v > 11) throw sym0 + ' needs 0–11';
+    if (kind === ARGKIND.NUM99 && !a.ind && a.t === 'num' && a.v > 99) throw sym0 + ' needs 0–99';
+    if ((kind === ARGKIND.NAMED || kind === ARGKIND.PRGM || kind === ARGKIND.RVAR || kind === ARGKIND.MAT) && !a.ind && a.t !== 'str') throw sym0 + ' needs a name or an IND argument';
+  }
+  let c1 = C0.code1, c2 = C0.code2;
+  if (cmd === SY('INPUT') && a && a.ind && a.t !== 'str') c2 = 0xee;
+  if (a && a.t === 'str') {
+    const sc = a.ind ? INDCODE.get(cmd) : SCODE.get(cmd);
+    if (sc === undefined) throw sym0 + (a.ind ? ' cannot take an IND name' : ' does not take a name');
+    const b = asmStr(a.v, 14, 'Name'); if (!b.length) throw 'Empty name';
+    if (b.length + ((sc & 0x80) ? 1 : 2) > 15) throw 'Name is too long for ' + sym0;
+    return { bytes: (sc & 0x80) ? [0xf0 + b.length + 1, sc, ...b] : [0xf0 + b.length + 2, 0xa7, sc, ...b] };
+  }
+  const out = [];
+  if (c1 !== 0) { if (c1 === 0xf2 && (c2 & 0x80) === 0) out.push(0xf3, 0xa7); else out.push(c1); }
+  else if (c2 === 0) throw sym0 + ' cannot be entered as a program line';
+  out.push(c2);
+  if (a) out.push(asmSuffix(a, false));
+  return { bytes: out };
+}
+/** Cut a trailing comment (`;`, `//` or `@`) off a listing line, ignoring those characters inside "quoted" text. */
+function stripComment(raw) {
+  const isC = (s, i) => s[i] === ';' || s[i] === '@' || (s[i] === '/' && s[i + 1] === '/');
+  let q = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (q) { if (ch === '"') { const n = raw[i + 1]; if (n === undefined || /\s/.test(n) || (isC(raw, i + 1) && raw.indexOf('"', i + 1) < 0)) q = false; } continue; }
+    if (ch === '"') { q = true; continue; }
+    if (isC(raw, i)) return raw.slice(0, i);
+  }
+  return raw;
+}
+/** Assemble a listing. Returns { bytes, errors:[{line,msg,src}], nprogs }. */
+function assembleText(text) {
+  const bytes = [], errors = []; let open = false, nprogs = 0;
+  text.replace(/^﻿/, '').replace(/\r/g, '').split('\n').forEach((raw, k) => {
+    let s = stripComment(raw).trim();
+    if (!s) return;
+    const mm = /^(\d+)(?:\s*[▸►▶▷◆◇•]\s*|\s+)(\S.*)$/.exec(s); if (mm) s = mm[2];
+    if (/^\{.*\}$/.test(s)) return;
+    try {
+      const r = asmLine(s); bytes.push(...r.bytes);
+      if (r.end) { open = false; nprogs++; } else open = true;
+    } catch (e) { errors.push({ line: k + 1, msg: String(e && e.message || e), src: raw.trim() }); }
+  });
+  if (open) { bytes.push(0xc0, 0x00, 0x0d); nprogs++; }
+  return { bytes: Uint8Array.from(bytes), errors, nprogs };
+}
+/** Text listing -> throw-away state (like rawToState). */
+function textToState(templateBuf, text) {
+  const r = assembleText(text);
+  if (r.errors.length) { const e = new Error(r.errors.length + ' line' + (r.errors.length === 1 ? '' : 's') + ' could not be read'); e.errors = r.errors; throw e; }
+  if (!r.bytes.length) throw new Error('No instructions found in this text file.');
+  return rawToState(templateBuf, r.bytes.buffer);
+}
+
 /* 5×8 glyphs (column bitmaps) of the characters needed for the initial display, from Free42's core_display.cc */
 const BLANK_FONT = {"32": [0, 0, 0, 0, 0], "46": [0, 96, 96, 0, 0], "48": [62, 81, 73, 69, 62], "67": [62, 65, 65, 65, 34], "77": [127, 2, 12, 2, 127], "97": [32, 84, 84, 84, 120], "101": [56, 84, 84, 84, 88], "108": [0, 65, 127, 64, 0], "109": [124, 4, 56, 4, 124], "111": [56, 68, 68, 68, 56], "114": [124, 8, 4, 4, 4], "120": [68, 40, 16, 40, 68], "121": [28, 160, 160, 160, 124], "128": [40, 0, 0, 0, 0]};
 /** A pristine Free42 state (default version 59; decimal build), laid out field by field like Free42's own
@@ -1586,7 +1805,7 @@ function writeState(S) {
   return cat(parts);
 }
 
-return { blankState, moveProgram, writeState, encodePhloat, convertVarRaw, serializeValue, analyze, analyzeS, planDelete, applyDelete, parseState, hpstr, insText, VIRTUAL, closure, emptyState, planTransfer, planRemoval, applyTransfer, storedNames };
+return { assembleText, textToState, asmLine, exportRaw, exportText, rawToState, blankState, moveProgram, writeState, encodePhloat, convertVarRaw, serializeValue, analyze, analyzeS, planDelete, applyDelete, parseState, hpstr, insText, VIRTUAL, closure, emptyState, planTransfer, planRemoval, applyTransfer, storedNames };
 } // makeAnalyzer
 
 if (typeof module !== 'undefined' && module.exports) module.exports = makeAnalyzer;
@@ -1729,6 +1948,11 @@ function downloadState(st) {
   document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
   notify('Downloaded “' + fn + '” (' + B(bytes.length) + ').');
 }
+function saveFile(data, fn, mime) {
+  const a = h('a', { href: URL.createObjectURL(new Blob([data], { type: mime || 'application/octet-stream' })), download: fn });
+  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+const safeName = s => (s || 'programs').replace(/\.f42$/i, '').replace(/[^A-Za-z0-9 ._-]+/g, '_').replace(/\s+/g, '-').replace(/^[._-]+|[._-]+$/g, '') || 'programs';
 let editingState = null;
 function renameState(st, name) {
   editingState = null; name = (name || '').trim();
@@ -1754,7 +1978,7 @@ function loadFiles(files) {
   const next = i => {
     if (i >= list.length) return;
     const rd = new FileReader();
-    rd.onload = () => { addState(rd.result, list[i].name); next(i + 1); };
+    rd.onload = () => { if (/\.(raw|txt|hp42s|hp42|prgm)$/i.test(list[i].name)) importRaw(rd.result, list[i].name); else addState(rd.result, list[i].name); next(i + 1); };
     rd.readAsArrayBuffer(list[i]);
   };
   next(0);
@@ -2021,6 +2245,7 @@ function openProgram(i, line) {
     }
     lst.append(h('div', { class: 'lrow' }, h('span', { class: 'ln' }), h('span', { class: 'ins lbl', text: 'END' })));
     const body = [
+      h('div', { class: 'btnrow' }, h('button', { title: 'Save this program (and, optionally, what it calls) as a .raw or .txt file', onclick: () => openExport(states.find(s => s.A === A) || curState, [i], false) }, 'Export…')),
       kv([['File range', mem(p.start) + ' – ' + mem(p.start + p.size) + '  (' + B(p.size) + ' incl. 3-byte END)'],
         ['Global labels', p.labels.map(l => l.name + ' (line ' + l.line + ')').join(', ') || '—'],
         ['Local labels', p.localLabels.map(l => l.name).join(', ') || '—'],
@@ -2153,8 +2378,9 @@ function renderPrograms(root) {
   const q = h('input', { type: 'search', placeholder: 'Filter programs by name…', 'aria-label': 'Filter programs', oninput: () => { f.q = q.value.trim().toLowerCase(); tbl.api.refresh(); } });
   const sel = h('select', { 'aria-label': 'Program filter', onchange: () => { f.show = sel.value; tbl.api.refresh(); } },
     ...[['all', 'All programs'], ['called', 'Called by other programs'], ['uncalled', 'Not called by any program'], ['menu', 'Reachable from a menu'], ['vars', 'Using named variables']].map(([v, t]) => h('option', { value: v, text: t })));
-  root.append(h('div', { class: 'panel' }, h('h2', { text: 'Programs' }), h('div', { class: 'toolbar' }, q, sel, count),
-    tbl, h('p', { class: 'note', text: 'Drag the ⠿ handle to reorder programs in the state (the final .END. stays last). Click a row to open the program: disassembly, calls, and every variable it uses (all cross-referenced). A program is the code between two END instructions; its name is its first global label.' })));
+  const fileBtns = h('span', { class: 'btnrow', style: { marginLeft: 'auto' } }, h('button', { title: 'Save programs as a .raw or .txt file', onclick: () => openExport(curState, [], true) }, 'Export…'), h('button', { title: 'Import programs from a .raw file or a .txt listing (or drop the file onto the page)', onclick: pickRawFile }, 'Import…'));
+  root.append(h('div', { class: 'panel' }, h('h2', { text: 'Programs' }), h('div', { class: 'toolbar' }, q, sel, count, fileBtns),
+    tbl, h('p', { class: 'note', text: 'Drag the ⠿ handle to reorder programs in the state (the final .END. stays last). Export saves programs as .raw or .txt; Import reads a .raw file or a .txt listing (also by dropping it on the page). Click a row to open the program: disassembly, calls, and every variable it uses (all cross-referenced). A program is the code between two END instructions; its name is its first global label.' })));
 }
 
 /* -------------------------------------------------------------- variables */
@@ -2673,8 +2899,9 @@ function renderDeps(root) {
       const oc = panes.find(p => p !== pane); if (oc) sel2.value = String(oc.st.id);
       const go = move => { const dst = states.find(x => x.id === +sel2.value); if (dst) openTransfer(pane.st, dst, roots.progs, roots.vars, move ? 'move' : 'copy'); };
       const del = h('button', { class: 'danger', onclick: () => openDelete(pane.st, roots.progs, roots.vars) }, 'Delete…');
-      xfer = [h('h4', { text: 'Copy / move / delete with dependencies' }), targets.length ? [sel2, h('div', { class: 'btnrow' }, h('button', { onclick: () => go(false) }, 'Copy…'), h('button', { onclick: () => go(true) }, 'Move…'), del)]
-        : [h('div', { class: 'btnrow' }, del), h('p', { class: 'note', text: 'Load or create a second state to copy or move this.' })]];
+      const exp = h('button', { disabled: !roots.progs.length, title: roots.progs.length ? 'Save the program and everything it calls as a .raw or .txt file' : 'Select a program to export', onclick: () => openExport(pane.st, roots.progs, false) }, 'Export…');
+      xfer = [h('h4', { text: 'Copy / move / export / delete with dependencies' }), targets.length ? [sel2, h('div', { class: 'btnrow' }, h('button', { onclick: () => go(false) }, 'Copy…'), h('button', { onclick: () => go(true) }, 'Move…'), exp, del)]
+        : [h('div', { class: 'btnrow' }, exp, del), h('p', { class: 'note', text: 'Load or create a second state to copy or move this.' })]];
     }
     insp.replaceChildren(...[h('h3', { class: 'mono', text: n.label }), panes.length > 1 ? h('p', { class: 'note', text: 'in ' + pane.st.name }) : null, h('p', { class: 'note', text: n.title || '' }),
       n.kind !== 'menu' ? h('button', { class: 'primary', onclick: () => openNode(pane, n) }, 'Details… ›') : null, hlInfo, xfer,
@@ -2697,11 +2924,13 @@ function renderDeps(root) {
 /* ------------------------------------------------------------ transfer dialog */
 let lastSnapshot = null;
 function openTransfer(srcSt, dstSt, rootProgs, rootVars, mode0) {
+  const imp = mode0 === 'import';
   const plan = F42.planTransfer(srcSt.A, dstSt.A, rootProgs, rootVars);
+  if (imp) { plan.items = plan.items.filter(it => it.kind === 'prog'); plan.notes = plan.notes.filter(n => !/different number formats|REGS|Only the register/.test(n)).map(n => n.replace(/^Referenced but not stored in the source \(not transferred\)/, 'Variables the programs use (not part of a program file)').replace(/in the source either/, 'in the file either')); if (srcSt.A.state.importTail) plan.notes.push('The file did not end with END; one was added to the last program.'); }
   const items = plan.items;
   const actions = {}; items.forEach(it => actions[it.key] = it.status === 'new' ? 'copy' : 'skip');
   let move = mode0 === 'move';
-  const rootNames = [...rootProgs.map(i => srcSt.A.programs[i].display), ...rootVars].join(', ');
+  const rootNames = imp ? rootProgs.length + ' program' + (rootProgs.length === 1 ? '' : 's') : [...rootProgs.map(i => srcSt.A.programs[i].display), ...rootVars].join(', ');
   const summary = h('div', { class: 'note' }), applyBtn = h('button', { class: 'primary' });
   const rows = items.map(it => {
     const cb = h('input', { type: 'checkbox', 'aria-label': 'Include ' + it.name });
@@ -2718,15 +2947,15 @@ function openTransfer(srcSt, dstSt, rootProgs, rootVars, mode0) {
   function refresh() {
     const n = (k, a) => items.filter(i => i.kind === k && (actions[i.key] === 'copy' || actions[i.key] === 'overwrite') && (a ? i.status === a : true)).length;
     summary.textContent = n('prog') + ' program' + (n('prog') === 1 ? '' : 's') + ', ' + n('var') + ' variable' + (n('var') === 1 ? '' : 's') + (n('reg') ? ' and ' + n('reg') + ' register entr' + (n('reg') === 1 ? 'y' : 'ies') : '') + ' will be written to “' + dstSt.name + '”.';
-    tbl.classList.toggle('nosrc', !move);
+    tbl.classList.toggle('nosrc', !move || imp);
     const rem = move ? F42.planRemoval(srcSt.A, items, actions) : null;
     for (const it of items) {
       const kept = rem && rem.kept.get(it.key);
-      it.lbl.textContent = it.status === 'identical' ? 'Nothing to do' : it.status === 'conflict' ? 'Overwrite target’s' : (move && !kept && it.kind !== 'reg' ? 'Move' : 'Copy');
+      it.lbl.textContent = it.status === 'identical' ? 'Nothing to do' : it.status === 'conflict' ? 'Overwrite target’s' : (imp ? 'Import' : move && !kept && it.kind !== 'reg' ? 'Move' : 'Copy');
       const incl = it.status === 'identical' || actions[it.key] === 'copy' || actions[it.key] === 'overwrite';
       it.srcCell.textContent = !move ? '' : it.kind === 'reg' ? '—' : !incl ? 'Stays (not transferred)' : kept ? 'Kept — ' + kept + ' (copied instead)' : 'Removed';
     }
-    applyBtn.textContent = move ? 'Move' : 'Copy';
+    applyBtn.textContent = imp ? 'Import' : move ? 'Move' : 'Copy';
   }
   const radio = (val, label) => h('label', { class: 'chk' }, h('input', { type: 'radio', name: 'xmode', value: val, checked: (val === 'move') === move, onchange: () => { move = val === 'move'; refresh(); } }), label);
   applyBtn.addEventListener('click', () => {
@@ -2739,11 +2968,12 @@ function openTransfer(srcSt, dstSt, rootProgs, rootVars, mode0) {
     const cnt = k => items.filter(i => i.kind === k && ['copy', 'overwrite'].includes(actions[i.key]) && i.status !== 'identical').length;
     const nP = cnt('prog'), nV = cnt('var'), nR = cnt('reg');
     renderStateList(); if (curState === srcSt || curState === dstSt) render();
-    notify((move ? 'Moved ' : 'Copied ') + nP + ' program(s), ' + nV + ' variable(s)' + (nR ? ' and ' + nR + ' register(s)' : '') + ' to “' + dstSt.name + '”.', undo);
+    notify((imp ? 'Imported ' : move ? 'Moved ' : 'Copied ') + nP + ' program(s), ' + nV + ' variable(s)' + (nR ? ' and ' + nR + ' register(s)' : '') + ' ' + (imp ? 'into' : 'to') + ' “' + dstSt.name + '”.', undo);
   });
   const body = [
-    h('p', null, 'From ', h('b', { text: srcSt.name }), ' to ', h('b', { text: dstSt.name }), '. Selected: ', h('span', { class: 'mono', text: rootNames }), ' — together with everything it needs.'),
-    h('div', { class: 'xmode' }, radio('copy', 'Copy (keep in source)'), radio('move', 'Move (remove from source what is no longer needed there)')),
+    imp ? h('p', null, 'Import the programs of ', h('b', { text: srcSt.name }), ' into ', h('b', { text: dstSt.name }), '. Programs that already exist there with identical content are skipped; tick “Overwrite target’s” to replace a program with the same label.')
+      : h('p', null, 'From ', h('b', { text: srcSt.name }), ' to ', h('b', { text: dstSt.name }), '. Selected: ', h('span', { class: 'mono', text: rootNames }), ' — together with everything it needs.'),
+    imp ? null : h('div', { class: 'xmode' }, radio('copy', 'Copy (keep in source)'), radio('move', 'Move (remove from source what is no longer needed there)')),
     nconf ? h('div', { class: 'warnbox' }, h('b', { text: nconf + ' conflict' + (nconf > 1 ? 's' : '') + ': ' }), 'the target state already has an item with the same name but different content. Tick “Overwrite target’s” per item. ',
       h('button', { type: 'button', class: 'linkbtn', onclick: () => setAll('overwrite') }, 'Overwrite all'), ' · ', h('button', { type: 'button', class: 'linkbtn', onclick: () => setAll('skip') }, 'Keep target’s for all')) : null,
     h('div', { class: 'tablewrap', style: { maxHeight: '360px' } }, tbl),
@@ -2752,7 +2982,8 @@ function openTransfer(srcSt, dstSt, rootProgs, rootVars, mode0) {
     h('div', { class: 'btnrow right' }, h('button', { onclick: closeDlg }, 'Cancel'), applyBtn)
   ];
   refresh();
-  pushDlg(() => ({ title: 'Transfer ' + rootNames, chips: [chip('From', srcSt.name), chip('To', dstSt.name), chip('Items', items.length)], body }));
+  applyBtn.textContent = imp ? 'Import' : applyBtn.textContent;
+  pushDlg(() => ({ title: (imp ? 'Import ' : 'Transfer ') + rootNames, chips: [chip(imp ? 'File' : 'From', srcSt.name), chip(imp ? 'Into' : 'To', dstSt.name), chip('Items', items.length)], body }));
 }
 
 /* ---------------------------------------------------------------- findings */
@@ -2837,6 +3068,100 @@ function openDelete(st, rootProgs, rootVars) {
     result, h('div', { class: 'btnrow right' }, h('button', { onclick: closeDlg }, 'Cancel'), applyBtn)];
   build();
   pushDlg(() => ({ title: 'Delete ' + rootNames, chips: [chip('State', st.name)], body }));
+}
+
+/* ------------------------------------------------- program files: export / import */
+/** Dialog to save programs as .raw (HP-42S raw bytecode, as Free42 / DM42 import it) or .txt (disassembly).
+ *  all: list every program of the state; otherwise the given programs plus everything they call. */
+function openExport(st, rootProgs, all) {
+  const A2 = st.A;
+  const L = A2.programs[A2.programs.length - 1]; const endIdx = L && !L.instrs.length ? L.index : -1;
+  const idxs = all ? A2.programs.map(p => p.index).filter(i => i !== endIdx) : [...F42.closure(A2, rootProgs, [], 'down').progs].sort((a, b) => a - b);
+  if (!idxs.length) { notify('This state has no programs to export.'); return; }
+  const on = new Set(idxs); let fmt = 'raw', edited = false;
+  const summary = h('div', { class: 'note' }), btn = h('button', { class: 'primary' }), note = h('p', { class: 'note' });
+  const nameIn = h('input', { type: 'text', 'aria-label': 'File name', style: { width: '16em' }, oninput: () => { edited = true; } });
+  const extLbl = h('span', { class: 'mono' });
+  const cbs = new Map();
+  const rows = idxs.map(i => {
+    const p = A2.programs[i];
+    const cb = h('input', { type: 'checkbox', 'aria-label': 'Export ' + p.display }); cb.checked = true; cbs.set(i, cb);
+    cb.addEventListener('change', () => { cb.checked ? on.add(i) : on.delete(i); refresh(); });
+    return h('tr', null, h('td', { class: 'mono' }, p.display, rootProgs.includes(i) ? h('span', { class: 'tag', text: 'selected' }) : null), h('td', { class: 'num note', text: B(p.size) }), h('td', { class: 'num note', text: p.lines }), h('td', null, h('label', { class: 'chk' }, cb, 'Export')));
+  });
+  const tbl = h('table', null, h('thead', null, h('tr', null, ['Program', 'Size', 'Lines', 'Include'].map(x => h('th', { text: x, style: { cursor: 'default' } })))), h('tbody', null, rows));
+  const setAll = v => { idxs.forEach(i => { cbs.get(i).checked = v; v ? on.add(i) : on.delete(i); }); refresh(); };
+  const radio = (val, label, hint) => h('label', { class: 'radio block' }, h('input', { type: 'radio', name: 'expfmt', value: val, checked: val === fmt, onchange: () => { fmt = val; refresh(); } }), h('span', null, h('b', { text: label }), h('span', { class: 'note', text: ' ' + hint })));
+  function sel() { return idxs.filter(i => on.has(i)); }
+  function refresh() {
+    const s = sel();
+    if (!edited) nameIn.value = s.length === 1 ? safeName(A2.programs[s[0]].display) : safeName(st.name) + '-programs';
+    extLbl.textContent = fmt === 'raw' ? '.raw' : '.txt';
+    const bytes = s.reduce((a, i) => a + A2.programs[i].size, 0);
+    summary.textContent = s.length + ' program' + (s.length === 1 ? '' : 's') + ', ' + B(bytes) + (fmt === 'raw' ? ' of program code' : ' of program code (as a text listing)') + ' will be written to one file.';
+    btn.disabled = !s.length; btn.textContent = 'Export ' + (fmt === 'raw' ? '.raw' : '.txt');
+    const names = new Set(); let nreg = new Set();
+    for (const e of A2.useEdges) if (on.has(e.prog)) { if (e.reg === undefined) names.add(e.name); else nreg.add(e.reg); }
+    const stored = F42.storedNames(A2, names);
+    note.textContent = (stored.length ? 'The selected programs use ' + stored.length + ' stored variable' + (stored.length === 1 ? '' : 's') + ' (' + stored.slice(0, 12).join(', ') + (stored.length > 12 ? ', …' : '') + ') and ' : 'They use ') + nreg.size + ' numbered register' + (nreg.size === 1 ? '' : 's') + '; program files contain code only, so these are not included.';
+  }
+  btn.addEventListener('click', () => {
+    const s = sel(); if (!s.length) return;
+    const fn = safeName(nameIn.value) + (fmt === 'raw' ? '.raw' : '.txt');
+    if (fmt === 'raw') saveFile(F42.exportRaw(A2.state, s), fn, 'application/octet-stream');
+    else saveFile(F42.exportText(A2, s), fn, 'text/plain;charset=utf-8');
+    closeDlg(); notify('Exported ' + s.length + ' program' + (s.length === 1 ? '' : 's') + ' as “' + fn + '”.');
+  });
+  const body = [
+    h('p', { class: 'note', text: all ? 'Choose the programs to save.' : 'The selected program and every program it calls (directly or indirectly). Untick what you do not want in the file.' }),
+    radio('raw', 'Raw (.raw)', '— HP-42S raw program format, the format Free42 and the DM42 use for importing and exporting programs.'),
+    radio('txt', 'Text (.txt)', '— numbered listing in the notation used by the disassembly; for reading, printing and version control.'),
+    h('div', { class: 'tablewrap', style: { maxHeight: '320px' } }, tbl),
+    h('div', { class: 'btnrow' }, h('button', { type: 'button', class: 'linkbtn', onclick: () => setAll(true) }, 'Select all'), ' · ', h('button', { type: 'button', class: 'linkbtn', onclick: () => setAll(false) }, 'Select none')),
+    h('div', { class: 'toolbar' }, h('span', { text: 'File name: ' }), nameIn, extLbl),
+    summary, note,
+    h('div', { class: 'btnrow right' }, h('button', { onclick: closeDlg }, 'Cancel'), btn)
+  ];
+  refresh();
+  pushDlg(() => ({ title: 'Export programs', chips: [chip('State', st.name), chip('Programs', idxs.length)], body }));
+}
+
+/** Import a .raw program file into the current state, through the transfer dialog (conflicts, undo, ...). */
+/** Program files are either raw bytecode (always contains NUL / control bytes, e.g. the END) or a text listing, whatever the extension. */
+function looksLikeText(buf) {
+  const u = new Uint8Array(buf);
+  for (const b of u) if (b < 9 || (b > 13 && b < 32)) return false;
+  return true;
+}
+function importRaw(buf, name) {
+  const dst = curState;
+  if (!dst) { showLoadError(name, 'Open or create a state first, then import the program file into it.'); return; }
+  let tmp;
+  try {
+    const tpl = toBuf(F42.blankState(59));
+    const S = looksLikeText(buf) ? F42.textToState(tpl, new TextDecoder('utf-8').decode(buf)) : F42.rawToState(tpl, buf);
+    tmp = { id: -1, name, A: F42.analyzeS(S, name) };
+    showLoadError(name, '');
+    openTransfer(tmp, dst, Array.from({ length: S.importCount }, (_, i) => i), [], 'import');
+  } catch (e) {
+    if (e.errors) openTextErrors(name, e.errors); else showLoadError(name, e.message);
+  }
+}
+function openTextErrors(name, errs) {
+  const shown = errs.slice(0, 100);
+  pushDlg(() => ({ title: 'Cannot import ' + name, chips: [chip('Problems', errs.length)], body: [
+    h('p', { text: 'Nothing was imported, because these lines could not be translated into program bytes. Fix them in the text file and import it again.' }),
+    h('div', { class: 'tablewrap', style: { maxHeight: '420px' } }, h('table', null,
+      h('thead', null, h('tr', null, ['Line', 'Text', 'Problem'].map(x => h('th', { text: x, style: { cursor: 'default' } })))),
+      h('tbody', null, shown.map(e => h('tr', null, h('td', { class: 'num', text: e.line }), h('td', { class: 'mono', text: e.src }), h('td', { text: e.msg })))))),
+    errs.length > shown.length ? h('p', { class: 'note', text: '… and ' + (errs.length - shown.length) + ' more.' }) : null,
+    h('p', { class: 'note', text: 'Expected notation: one instruction per line as in the disassembly (e.g. LBL "FOO", 1.5ᴇ3, STO 05, XEQ IND ST X, KEY 1 GTO "A"); line numbers, { … Byte Prgm } headers and comments (after ;  //  or @) are ignored.' }),
+    h('div', { class: 'btnrow right' }, h('button', { class: 'primary', onclick: closeDlg }, 'Close'))] }));
+}
+function pickRawFile() {
+  const inp = h('input', { type: 'file', accept: '.raw,.txt,.hp42s,.hp42,.prgm', style: { display: 'none' } });
+  inp.addEventListener('change', () => { const f = inp.files[0]; inp.remove(); if (!f) return; const rd = new FileReader(); rd.onload = () => importRaw(rd.result, f.name); rd.readAsArrayBuffer(f); });
+  document.body.append(inp); inp.click();
 }
 /* ----------------------------------------------------------------- export */
 function exportJSON() {

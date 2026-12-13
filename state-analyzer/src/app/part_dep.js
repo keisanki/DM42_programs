@@ -262,8 +262,9 @@ function renderDeps(root) {
       const oc = panes.find(p => p !== pane); if (oc) sel2.value = String(oc.st.id);
       const go = move => { const dst = states.find(x => x.id === +sel2.value); if (dst) openTransfer(pane.st, dst, roots.progs, roots.vars, move ? 'move' : 'copy'); };
       const del = h('button', { class: 'danger', onclick: () => openDelete(pane.st, roots.progs, roots.vars) }, 'Delete…');
-      xfer = [h('h4', { text: 'Copy / move / delete with dependencies' }), targets.length ? [sel2, h('div', { class: 'btnrow' }, h('button', { onclick: () => go(false) }, 'Copy…'), h('button', { onclick: () => go(true) }, 'Move…'), del)]
-        : [h('div', { class: 'btnrow' }, del), h('p', { class: 'note', text: 'Load or create a second state to copy or move this.' })]];
+      const exp = h('button', { disabled: !roots.progs.length, title: roots.progs.length ? 'Save the program and everything it calls as a .raw or .txt file' : 'Select a program to export', onclick: () => openExport(pane.st, roots.progs, false) }, 'Export…');
+      xfer = [h('h4', { text: 'Copy / move / export / delete with dependencies' }), targets.length ? [sel2, h('div', { class: 'btnrow' }, h('button', { onclick: () => go(false) }, 'Copy…'), h('button', { onclick: () => go(true) }, 'Move…'), exp, del)]
+        : [h('div', { class: 'btnrow' }, exp, del), h('p', { class: 'note', text: 'Load or create a second state to copy or move this.' })]];
     }
     insp.replaceChildren(...[h('h3', { class: 'mono', text: n.label }), panes.length > 1 ? h('p', { class: 'note', text: 'in ' + pane.st.name }) : null, h('p', { class: 'note', text: n.title || '' }),
       n.kind !== 'menu' ? h('button', { class: 'primary', onclick: () => openNode(pane, n) }, 'Details… ›') : null, hlInfo, xfer,
@@ -286,11 +287,13 @@ function renderDeps(root) {
 /* ------------------------------------------------------------ transfer dialog */
 let lastSnapshot = null;
 function openTransfer(srcSt, dstSt, rootProgs, rootVars, mode0) {
+  const imp = mode0 === 'import';
   const plan = F42.planTransfer(srcSt.A, dstSt.A, rootProgs, rootVars);
+  if (imp) { plan.items = plan.items.filter(it => it.kind === 'prog'); plan.notes = plan.notes.filter(n => !/different number formats|REGS|Only the register/.test(n)).map(n => n.replace(/^Referenced but not stored in the source \(not transferred\)/, 'Variables the programs use (not part of a program file)').replace(/in the source either/, 'in the file either')); if (srcSt.A.state.importTail) plan.notes.push('The file did not end with END; one was added to the last program.'); }
   const items = plan.items;
   const actions = {}; items.forEach(it => actions[it.key] = it.status === 'new' ? 'copy' : 'skip');
   let move = mode0 === 'move';
-  const rootNames = [...rootProgs.map(i => srcSt.A.programs[i].display), ...rootVars].join(', ');
+  const rootNames = imp ? rootProgs.length + ' program' + (rootProgs.length === 1 ? '' : 's') : [...rootProgs.map(i => srcSt.A.programs[i].display), ...rootVars].join(', ');
   const summary = h('div', { class: 'note' }), applyBtn = h('button', { class: 'primary' });
   const rows = items.map(it => {
     const cb = h('input', { type: 'checkbox', 'aria-label': 'Include ' + it.name });
@@ -307,15 +310,15 @@ function openTransfer(srcSt, dstSt, rootProgs, rootVars, mode0) {
   function refresh() {
     const n = (k, a) => items.filter(i => i.kind === k && (actions[i.key] === 'copy' || actions[i.key] === 'overwrite') && (a ? i.status === a : true)).length;
     summary.textContent = n('prog') + ' program' + (n('prog') === 1 ? '' : 's') + ', ' + n('var') + ' variable' + (n('var') === 1 ? '' : 's') + (n('reg') ? ' and ' + n('reg') + ' register entr' + (n('reg') === 1 ? 'y' : 'ies') : '') + ' will be written to “' + dstSt.name + '”.';
-    tbl.classList.toggle('nosrc', !move);
+    tbl.classList.toggle('nosrc', !move || imp);
     const rem = move ? F42.planRemoval(srcSt.A, items, actions) : null;
     for (const it of items) {
       const kept = rem && rem.kept.get(it.key);
-      it.lbl.textContent = it.status === 'identical' ? 'Nothing to do' : it.status === 'conflict' ? 'Overwrite target’s' : (move && !kept && it.kind !== 'reg' ? 'Move' : 'Copy');
+      it.lbl.textContent = it.status === 'identical' ? 'Nothing to do' : it.status === 'conflict' ? 'Overwrite target’s' : (imp ? 'Import' : move && !kept && it.kind !== 'reg' ? 'Move' : 'Copy');
       const incl = it.status === 'identical' || actions[it.key] === 'copy' || actions[it.key] === 'overwrite';
       it.srcCell.textContent = !move ? '' : it.kind === 'reg' ? '—' : !incl ? 'Stays (not transferred)' : kept ? 'Kept — ' + kept + ' (copied instead)' : 'Removed';
     }
-    applyBtn.textContent = move ? 'Move' : 'Copy';
+    applyBtn.textContent = imp ? 'Import' : move ? 'Move' : 'Copy';
   }
   const radio = (val, label) => h('label', { class: 'chk' }, h('input', { type: 'radio', name: 'xmode', value: val, checked: (val === 'move') === move, onchange: () => { move = val === 'move'; refresh(); } }), label);
   applyBtn.addEventListener('click', () => {
@@ -328,11 +331,12 @@ function openTransfer(srcSt, dstSt, rootProgs, rootVars, mode0) {
     const cnt = k => items.filter(i => i.kind === k && ['copy', 'overwrite'].includes(actions[i.key]) && i.status !== 'identical').length;
     const nP = cnt('prog'), nV = cnt('var'), nR = cnt('reg');
     renderStateList(); if (curState === srcSt || curState === dstSt) render();
-    notify((move ? 'Moved ' : 'Copied ') + nP + ' program(s), ' + nV + ' variable(s)' + (nR ? ' and ' + nR + ' register(s)' : '') + ' to “' + dstSt.name + '”.', undo);
+    notify((imp ? 'Imported ' : move ? 'Moved ' : 'Copied ') + nP + ' program(s), ' + nV + ' variable(s)' + (nR ? ' and ' + nR + ' register(s)' : '') + ' ' + (imp ? 'into' : 'to') + ' “' + dstSt.name + '”.', undo);
   });
   const body = [
-    h('p', null, 'From ', h('b', { text: srcSt.name }), ' to ', h('b', { text: dstSt.name }), '. Selected: ', h('span', { class: 'mono', text: rootNames }), ' — together with everything it needs.'),
-    h('div', { class: 'xmode' }, radio('copy', 'Copy (keep in source)'), radio('move', 'Move (remove from source what is no longer needed there)')),
+    imp ? h('p', null, 'Import the programs of ', h('b', { text: srcSt.name }), ' into ', h('b', { text: dstSt.name }), '. Programs that already exist there with identical content are skipped; tick “Overwrite target’s” to replace a program with the same label.')
+      : h('p', null, 'From ', h('b', { text: srcSt.name }), ' to ', h('b', { text: dstSt.name }), '. Selected: ', h('span', { class: 'mono', text: rootNames }), ' — together with everything it needs.'),
+    imp ? null : h('div', { class: 'xmode' }, radio('copy', 'Copy (keep in source)'), radio('move', 'Move (remove from source what is no longer needed there)')),
     nconf ? h('div', { class: 'warnbox' }, h('b', { text: nconf + ' conflict' + (nconf > 1 ? 's' : '') + ': ' }), 'the target state already has an item with the same name but different content. Tick “Overwrite target’s” per item. ',
       h('button', { type: 'button', class: 'linkbtn', onclick: () => setAll('overwrite') }, 'Overwrite all'), ' · ', h('button', { type: 'button', class: 'linkbtn', onclick: () => setAll('skip') }, 'Keep target’s for all')) : null,
     h('div', { class: 'tablewrap', style: { maxHeight: '360px' } }, tbl),
@@ -341,7 +345,8 @@ function openTransfer(srcSt, dstSt, rootProgs, rootVars, mode0) {
     h('div', { class: 'btnrow right' }, h('button', { onclick: closeDlg }, 'Cancel'), applyBtn)
   ];
   refresh();
-  pushDlg(() => ({ title: 'Transfer ' + rootNames, chips: [chip('From', srcSt.name), chip('To', dstSt.name), chip('Items', items.length)], body }));
+  applyBtn.textContent = imp ? 'Import' : applyBtn.textContent;
+  pushDlg(() => ({ title: (imp ? 'Import ' : 'Transfer ') + rootNames, chips: [chip(imp ? 'File' : 'From', srcSt.name), chip(imp ? 'Into' : 'To', dstSt.name), chip('Items', items.length)], body }));
 }
 
 /* ---------------------------------------------------------------- findings */
@@ -426,4 +431,98 @@ function openDelete(st, rootProgs, rootVars) {
     result, h('div', { class: 'btnrow right' }, h('button', { onclick: closeDlg }, 'Cancel'), applyBtn)];
   build();
   pushDlg(() => ({ title: 'Delete ' + rootNames, chips: [chip('State', st.name)], body }));
+}
+
+/* ------------------------------------------------- program files: export / import */
+/** Dialog to save programs as .raw (HP-42S raw bytecode, as Free42 / DM42 import it) or .txt (disassembly).
+ *  all: list every program of the state; otherwise the given programs plus everything they call. */
+function openExport(st, rootProgs, all) {
+  const A2 = st.A;
+  const L = A2.programs[A2.programs.length - 1]; const endIdx = L && !L.instrs.length ? L.index : -1;
+  const idxs = all ? A2.programs.map(p => p.index).filter(i => i !== endIdx) : [...F42.closure(A2, rootProgs, [], 'down').progs].sort((a, b) => a - b);
+  if (!idxs.length) { notify('This state has no programs to export.'); return; }
+  const on = new Set(idxs); let fmt = 'raw', edited = false;
+  const summary = h('div', { class: 'note' }), btn = h('button', { class: 'primary' }), note = h('p', { class: 'note' });
+  const nameIn = h('input', { type: 'text', 'aria-label': 'File name', style: { width: '16em' }, oninput: () => { edited = true; } });
+  const extLbl = h('span', { class: 'mono' });
+  const cbs = new Map();
+  const rows = idxs.map(i => {
+    const p = A2.programs[i];
+    const cb = h('input', { type: 'checkbox', 'aria-label': 'Export ' + p.display }); cb.checked = true; cbs.set(i, cb);
+    cb.addEventListener('change', () => { cb.checked ? on.add(i) : on.delete(i); refresh(); });
+    return h('tr', null, h('td', { class: 'mono' }, p.display, rootProgs.includes(i) ? h('span', { class: 'tag', text: 'selected' }) : null), h('td', { class: 'num note', text: B(p.size) }), h('td', { class: 'num note', text: p.lines }), h('td', null, h('label', { class: 'chk' }, cb, 'Export')));
+  });
+  const tbl = h('table', null, h('thead', null, h('tr', null, ['Program', 'Size', 'Lines', 'Include'].map(x => h('th', { text: x, style: { cursor: 'default' } })))), h('tbody', null, rows));
+  const setAll = v => { idxs.forEach(i => { cbs.get(i).checked = v; v ? on.add(i) : on.delete(i); }); refresh(); };
+  const radio = (val, label, hint) => h('label', { class: 'radio block' }, h('input', { type: 'radio', name: 'expfmt', value: val, checked: val === fmt, onchange: () => { fmt = val; refresh(); } }), h('span', null, h('b', { text: label }), h('span', { class: 'note', text: ' ' + hint })));
+  function sel() { return idxs.filter(i => on.has(i)); }
+  function refresh() {
+    const s = sel();
+    if (!edited) nameIn.value = s.length === 1 ? safeName(A2.programs[s[0]].display) : safeName(st.name) + '-programs';
+    extLbl.textContent = fmt === 'raw' ? '.raw' : '.txt';
+    const bytes = s.reduce((a, i) => a + A2.programs[i].size, 0);
+    summary.textContent = s.length + ' program' + (s.length === 1 ? '' : 's') + ', ' + B(bytes) + (fmt === 'raw' ? ' of program code' : ' of program code (as a text listing)') + ' will be written to one file.';
+    btn.disabled = !s.length; btn.textContent = 'Export ' + (fmt === 'raw' ? '.raw' : '.txt');
+    const names = new Set(); let nreg = new Set();
+    for (const e of A2.useEdges) if (on.has(e.prog)) { if (e.reg === undefined) names.add(e.name); else nreg.add(e.reg); }
+    const stored = F42.storedNames(A2, names);
+    note.textContent = (stored.length ? 'The selected programs use ' + stored.length + ' stored variable' + (stored.length === 1 ? '' : 's') + ' (' + stored.slice(0, 12).join(', ') + (stored.length > 12 ? ', …' : '') + ') and ' : 'They use ') + nreg.size + ' numbered register' + (nreg.size === 1 ? '' : 's') + '; program files contain code only, so these are not included.';
+  }
+  btn.addEventListener('click', () => {
+    const s = sel(); if (!s.length) return;
+    const fn = safeName(nameIn.value) + (fmt === 'raw' ? '.raw' : '.txt');
+    if (fmt === 'raw') saveFile(F42.exportRaw(A2.state, s), fn, 'application/octet-stream');
+    else saveFile(F42.exportText(A2, s), fn, 'text/plain;charset=utf-8');
+    closeDlg(); notify('Exported ' + s.length + ' program' + (s.length === 1 ? '' : 's') + ' as “' + fn + '”.');
+  });
+  const body = [
+    h('p', { class: 'note', text: all ? 'Choose the programs to save.' : 'The selected program and every program it calls (directly or indirectly). Untick what you do not want in the file.' }),
+    radio('raw', 'Raw (.raw)', '— HP-42S raw program format, the format Free42 and the DM42 use for importing and exporting programs.'),
+    radio('txt', 'Text (.txt)', '— numbered listing in the notation used by the disassembly; for reading, printing and version control.'),
+    h('div', { class: 'tablewrap', style: { maxHeight: '320px' } }, tbl),
+    h('div', { class: 'btnrow' }, h('button', { type: 'button', class: 'linkbtn', onclick: () => setAll(true) }, 'Select all'), ' · ', h('button', { type: 'button', class: 'linkbtn', onclick: () => setAll(false) }, 'Select none')),
+    h('div', { class: 'toolbar' }, h('span', { text: 'File name: ' }), nameIn, extLbl),
+    summary, note,
+    h('div', { class: 'btnrow right' }, h('button', { onclick: closeDlg }, 'Cancel'), btn)
+  ];
+  refresh();
+  pushDlg(() => ({ title: 'Export programs', chips: [chip('State', st.name), chip('Programs', idxs.length)], body }));
+}
+
+/** Import a .raw program file into the current state, through the transfer dialog (conflicts, undo, ...). */
+/** Program files are either raw bytecode (always contains NUL / control bytes, e.g. the END) or a text listing, whatever the extension. */
+function looksLikeText(buf) {
+  const u = new Uint8Array(buf);
+  for (const b of u) if (b < 9 || (b > 13 && b < 32)) return false;
+  return true;
+}
+function importRaw(buf, name) {
+  const dst = curState;
+  if (!dst) { showLoadError(name, 'Open or create a state first, then import the program file into it.'); return; }
+  let tmp;
+  try {
+    const tpl = toBuf(F42.blankState(59));
+    const S = looksLikeText(buf) ? F42.textToState(tpl, new TextDecoder('utf-8').decode(buf)) : F42.rawToState(tpl, buf);
+    tmp = { id: -1, name, A: F42.analyzeS(S, name) };
+    showLoadError(name, '');
+    openTransfer(tmp, dst, Array.from({ length: S.importCount }, (_, i) => i), [], 'import');
+  } catch (e) {
+    if (e.errors) openTextErrors(name, e.errors); else showLoadError(name, e.message);
+  }
+}
+function openTextErrors(name, errs) {
+  const shown = errs.slice(0, 100);
+  pushDlg(() => ({ title: 'Cannot import ' + name, chips: [chip('Problems', errs.length)], body: [
+    h('p', { text: 'Nothing was imported, because these lines could not be translated into program bytes. Fix them in the text file and import it again.' }),
+    h('div', { class: 'tablewrap', style: { maxHeight: '420px' } }, h('table', null,
+      h('thead', null, h('tr', null, ['Line', 'Text', 'Problem'].map(x => h('th', { text: x, style: { cursor: 'default' } })))),
+      h('tbody', null, shown.map(e => h('tr', null, h('td', { class: 'num', text: e.line }), h('td', { class: 'mono', text: e.src }), h('td', { text: e.msg })))))),
+    errs.length > shown.length ? h('p', { class: 'note', text: '… and ' + (errs.length - shown.length) + ' more.' }) : null,
+    h('p', { class: 'note', text: 'Expected notation: one instruction per line as in the disassembly (e.g. LBL "FOO", 1.5ᴇ3, STO 05, XEQ IND ST X, KEY 1 GTO "A"); line numbers, { … Byte Prgm } headers and comments (after ;  //  or @) are ignored.' }),
+    h('div', { class: 'btnrow right' }, h('button', { class: 'primary', onclick: closeDlg }, 'Close'))] }));
+}
+function pickRawFile() {
+  const inp = h('input', { type: 'file', accept: '.raw,.txt,.hp42s,.hp42,.prgm', style: { display: 'none' } });
+  inp.addEventListener('change', () => { const f = inp.files[0]; inp.remove(); if (!f) return; const rd = new FileReader(); rd.onload = () => importRaw(rd.result, f.name); rd.readAsArrayBuffer(f); });
+  document.body.append(inp); inp.click();
 }

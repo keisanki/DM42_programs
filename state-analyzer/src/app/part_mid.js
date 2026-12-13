@@ -113,6 +113,7 @@ function openProgram(i, line) {
     }
     lst.append(h('div', { class: 'lrow' }, h('span', { class: 'ln' }), h('span', { class: 'ins lbl', text: 'END' })));
     const body = [
+      h('div', { class: 'btnrow' }, h('button', { title: 'Save this program (and, optionally, what it calls) as a .raw or .txt file', onclick: () => openExport(states.find(s => s.A === A) || curState, [i], false) }, 'Export…')),
       kv([['File range', mem(p.start) + ' – ' + mem(p.start + p.size) + '  (' + B(p.size) + ' incl. 3-byte END)'],
         ['Global labels', p.labels.map(l => l.name + ' (line ' + l.line + ')').join(', ') || '—'],
         ['Local labels', p.localLabels.map(l => l.name).join(', ') || '—'],
@@ -245,8 +246,9 @@ function renderPrograms(root) {
   const q = h('input', { type: 'search', placeholder: 'Filter programs by name…', 'aria-label': 'Filter programs', oninput: () => { f.q = q.value.trim().toLowerCase(); tbl.api.refresh(); } });
   const sel = h('select', { 'aria-label': 'Program filter', onchange: () => { f.show = sel.value; tbl.api.refresh(); } },
     ...[['all', 'All programs'], ['called', 'Called by other programs'], ['uncalled', 'Not called by any program'], ['menu', 'Reachable from a menu'], ['vars', 'Using named variables']].map(([v, t]) => h('option', { value: v, text: t })));
-  root.append(h('div', { class: 'panel' }, h('h2', { text: 'Programs' }), h('div', { class: 'toolbar' }, q, sel, count),
-    tbl, h('p', { class: 'note', text: 'Drag the ⠿ handle to reorder programs in the state (the final .END. stays last). Click a row to open the program: disassembly, calls, and every variable it uses (all cross-referenced). A program is the code between two END instructions; its name is its first global label.' })));
+  const fileBtns = h('span', { class: 'btnrow', style: { marginLeft: 'auto' } }, h('button', { title: 'Save programs as a .raw or .txt file', onclick: () => openExport(curState, [], true) }, 'Export…'), h('button', { title: 'Import programs from a .raw file or a .txt listing (or drop the file onto the page)', onclick: pickRawFile }, 'Import…'));
+  root.append(h('div', { class: 'panel' }, h('h2', { text: 'Programs' }), h('div', { class: 'toolbar' }, q, sel, count, fileBtns),
+    tbl, h('p', { class: 'note', text: 'Drag the ⠿ handle to reorder programs in the state (the final .END. stays last). Export saves programs as .raw or .txt; Import reads a .raw file or a .txt listing (also by dropping it on the page). Click a row to open the program: disassembly, calls, and every variable it uses (all cross-referenced). A program is the code between two END instructions; its name is its first global label.' })));
 }
 
 /* -------------------------------------------------------------- variables */

@@ -130,6 +130,11 @@ function downloadState(st) {
   document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
   notify('Downloaded “' + fn + '” (' + B(bytes.length) + ').');
 }
+function saveFile(data, fn, mime) {
+  const a = h('a', { href: URL.createObjectURL(new Blob([data], { type: mime || 'application/octet-stream' })), download: fn });
+  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+const safeName = s => (s || 'programs').replace(/\.f42$/i, '').replace(/[^A-Za-z0-9 ._-]+/g, '_').replace(/\s+/g, '-').replace(/^[._-]+|[._-]+$/g, '') || 'programs';
 let editingState = null;
 function renameState(st, name) {
   editingState = null; name = (name || '').trim();
@@ -155,7 +160,7 @@ function loadFiles(files) {
   const next = i => {
     if (i >= list.length) return;
     const rd = new FileReader();
-    rd.onload = () => { addState(rd.result, list[i].name); next(i + 1); };
+    rd.onload = () => { if (/\.(raw|txt|hp42s|hp42|prgm)$/i.test(list[i].name)) importRaw(rd.result, list[i].name); else addState(rd.result, list[i].name); next(i + 1); };
     rd.readAsArrayBuffer(list[i]);
   };
   next(0);

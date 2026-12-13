@@ -300,6 +300,7 @@ function decodeStream(r, nprogs) {
       xs.buf = [];
     }
   }
+  if (r.allowTail && cur.instrs.length) { cur.end = r.pos; cur.endOff = r.pos; cur.noEnd = true; programs.push(cur); }
   return programs;
 }
 
@@ -1113,6 +1114,224 @@ function applyTransfer(srcA, dstA, items, actions, move) {
   return removed;
 }
 
+
+/* ------------------------------------------------------ program files (.raw / .txt) */
+/** Raw bytes of program i of a state (HP-42S raw format, ending with END — identical to what a .raw file holds). */
+function progBytes(S, p) { return p.raw || S.u8.slice(p.start, p.end); }
+/** Concatenated raw bytes of the given programs. */
+function exportRaw(S, idxs) { return cat(idxs.map(i => progBytes(S, S.progs[i]))); }
+/** Plain-text listing of the given programs (one instruction per line, same wording as the disassembly). */
+function exportText(A, idxs) {
+  const out = [];
+  for (const i of idxs) {
+    const p = A.programs[i]; const pad = n => String(n).padStart(2, '0');
+    out.push(pad(0) + ' { ' + p.size + '-Byte Prgm }');
+    for (const ins of p.instrs) out.push(pad(ins.line) + ' ' + ins.text.replace(/\n/g, '[LF]'));
+    out.push(pad(p.instrs.length + 1) + ' .END.');
+    out.push('');
+  }
+  return out.join('\n');
+}
+/** Build a throw-away state (cloned from the template's settings) that holds exactly the programs of a .raw file,
+ *  so that the normal transfer machinery can import them. */
+function rawToState(templateBuf, rawBuf) {
+  const u8 = new Uint8Array(rawBuf);
+  const r = new Reader(u8.slice().buffer); r.allowTail = true;
+  const progs = decodeStream(r, Infinity);
+  const real = progs.filter(p => p.instrs.length || !p.noEnd);
+  if (!real.length) throw new Error('No programs found in this file (is it really a .raw program file?)');
+  const S = emptyState(templateBuf);
+  const END = [0xC0, 0x00, 0x0D];
+  const raw = u8.slice();
+  S.progs = real.map(p => ({ instrs: p.instrs, nulls: p.nulls, raw: p.noEnd ? cat([raw.subarray(p.start, p.end), new Uint8Array(END)]) : raw.slice(p.start, p.end),
+    endBytes3: p.noEnd ? 3 : p.end - p.endOff, start: 0, end: 0, endOff: 0 }));
+  S.progs.push({ instrs: [], nulls: 0, raw: new Uint8Array(END), start: 0, end: 3, endOff: 0 });
+  S.locked = S.progs.map(() => false); S.currentPrgm = 0;
+  relayout(S);
+  S.importCount = real.length; S.importTail = progs.some(p => p.noEnd);
+  return S;
+}
+
+
+/* ------------------------------------------------------ text assembler (.txt -> raw bytecode) */
+/* The inverse of decodeStream()/insText(): turns a listing in the notation of the disassembly into HP-42S raw
+ * program bytes. The byte layouts follow Free42's export_hp42s() (core_main.cc). */
+const UNI2HP = new Map();
+for (let c = 0; c < 128; c++) { const ch = hpch(c); if (!UNI2HP.has(ch)) UNI2HP.set(ch, c); }
+UNI2HP.set('μ', 17); UNI2HP.set('↑', 94); UNI2HP.set('├', 127); UNI2HP.set('▒', 4);
+const symIdx = new Map(); CMDS.forEach((c, i) => { if (!symIdx.has(c.sym)) symIdx.set(c.sym, i); });
+const SCODE = new Map(), INDCODE = new Map();
+for (let b = 0; b < T.hp42ext.length; b++) { const e = T.hp42ext[b]; if (!e) continue; if (e[1] === 0 && !SCODE.has(e[0])) SCODE.set(e[0], b); else if (e[1] === 1 && !INDCODE.has(e[0])) INDCODE.set(e[0], b); }
+const normName = s => s.toUpperCase().replace(/SIGMA/g, 'Σ').replace(/÷/g, '/').replace(/×/g, '*').replace(/↑/g, '^').replace(/↓/g, 'V').replace(/→/g, '->').replace(/←/g, '<-')
+  .replace(/≤/g, '<=').replace(/≥/g, '>=').replace(/≠|!=/g, '#').replace(/π/g, 'PI').replace(/[►▸▶▷◆◇]/g, '');
+const NAMEIDX = new Map();
+CMDS.forEach((c, i) => { if (!c.name.length || (c.flags & 0x44)) return; const n = normName(hpstr(c.name)); if (!NAMEIDX.has(n)) NAMEIDX.set(n, i); });
+for (const [a, b] of [['RDN', 'R↓'], ['RUP', 'R↑'], ['CHS', '+/-'], ['SWAP', 'X<>Y'], ['SQRT', '√X'], ['LSTX', 'LASTX'], ['STOX', 'STO×'], ['RCLX', 'RCL×']]) { const k = NAMEIDX.get(normName(b)); if (k !== undefined && !NAMEIDX.has(normName(a))) NAMEIDX.set(normName(a), k); }
+const SY = n => symIdx.get(n);
+const STKB = { T: 0x70, Z: 0x71, Y: 0x72, X: 0x73, L: 0x74 };
+
+function asmStr(s, max, what) {
+  const out = [];
+  for (let i = 0; i < s.length; i++) {
+    if (s.startsWith('[LF]', i)) { out.push(10); i += 3; continue; }
+    const m = /^\\x([0-9a-fA-F]{2})/.exec(s.slice(i)); if (m) { out.push(parseInt(m[1], 16)); i += 3; continue; }
+    const b = UNI2HP.get(s[i]); if (b === undefined) throw 'Character “' + s[i] + '” is not in the HP-42S character set';
+    out.push(b);
+  }
+  if (max !== undefined && out.length > max) throw (what || 'String') + ' is too long (' + out.length + ' characters, at most ' + max + ')';
+  return out;
+}
+function asmArg(s) {
+  s = s.trim(); if (!s) return null;
+  let ind = false, m;
+  if ((m = /^IND\s+(.*)$/i.exec(s))) { ind = true; s = m[1].trim(); }
+  if (s[0] === '"') { if (s.length < 2 || s[s.length - 1] !== '"') throw 'Unterminated string'; return { t: 'str', v: s.slice(1, -1), ind }; }
+  if ((m = /^ST\s*([XYZTL])$/i.exec(s))) return { t: 'stk', v: m[1].toUpperCase(), ind };
+  if (/^\d+$/.test(s)) return { t: 'num', v: +s, ind };
+  if (/^[A-Ja-e]$/.test(s)) { if (ind) throw 'A local label cannot be indirect'; return { t: 'lbl', v: s, ind }; }
+  throw 'Cannot read the argument “' + s + '”';
+}
+function asmSuffix(a, allowLbl) {
+  const i = a.ind ? 0x80 : 0;
+  if (a.t === 'num') { if (a.v > 127) throw 'Number out of range (' + a.v + ')'; return i + a.v; }
+  if (a.t === 'stk') return i + STKB[a.v];
+  if (a.t === 'lbl') { if (!allowLbl) throw 'A local label is not allowed here'; return a.v <= 'J' ? a.v.charCodeAt(0) - 65 + 0x66 : a.v.charCodeAt(0) - 97 + 0x7b; }
+  throw 'A name is not allowed here';
+}
+const NUMTXT = /^-?(\d+[.,]?\d*|[.,]\d+)?([ᴇEe]-?\d*)?$/;
+function asmNumber(s) {
+  if (!NUMTXT.test(s) || !/[\dᴇ]/.test(s)) return null;
+  const b = []; for (const ch of s) b.push(ch === '.' || ch === ',' ? 0x1a : /[ᴇEe]/.test(ch) ? 0x1b : ch === '-' ? 0x1c : 0x10 + (+ch));
+  b.push(0); return b;
+}
+const ARGKIND = { NONE: 0, NUM9: 4, NUM11: 5, NUM99: 6, NAMED: 3, PRGM: 12, RVAR: 13, MAT: 14 };
+/** One instruction -> bytes. Throws a message string. */
+function asmLine(s) {
+  s = s.trim(); let m;
+  if (/^\.?END\.?$/i.test(s)) return { bytes: [0xc0, 0x00, 0x0d], end: true };
+  if ((m = /^(?:⊢|├|\|-)?"(.*)"$/.exec(s)) && /^(?:⊢|├|\|-)?"/.test(s)) {
+    const app = !s.startsWith('"'); const b = [...(app ? [127] : []), ...asmStr(m[1])];
+    if (b.length > 15) throw 'String is too long (' + b.length + ' characters, at most 15)';
+    return { bytes: [0xf0 + b.length, ...b] };
+  }
+  const num = asmNumber(s); if (num) return { bytes: num };
+  if ((m = /^KEY\s*(\d)\s*(⇧|\^|SHIFT)?\s+(GTO|XEQ)\s+(.+)$/i.exec(s))) {
+    const d = +m[1], shift = !!m[2], g = m[3].toUpperCase() === 'GTO';
+    if (d < 1 || d > (shift ? 6 : 9)) throw shift ? 'Shifted keys are 1–6' : 'Keys are 1–9';
+    const a = asmArg(m[4]); const keynum = (shift ? 9 : 0) + d;
+    if (a.t === 'str') { const b = asmStr(a.v, 13, 'Name'); if (!b.length) throw 'Empty name'; return { bytes: [0xf2 + b.length, (g ? 0xc3 : 0xc2) + (a.ind ? 8 : 0), keynum, ...b] }; }
+    return { bytes: [0xf3, g ? 0xe3 : 0xe2, keynum, asmSuffix(a, true)] };
+  }
+  if ((m = /^ASSIGN\s+"(.*)"\s+TO\s+(n|-|⇧)?\s*(\d+)$/i.exec(s))) {
+    const n = +m[3], shift = !!m[2]; if (n < 1 || n > 18) throw 'ASSIGN key must be 01–18';
+    const b = asmStr(m[1], 13, 'Name'); if (!b.length) throw 'Empty name';
+    return { bytes: [0xf2 + b.length, 0xc0, ...b, (shift ? 18 : 0) + n - 1] };
+  }
+  if ((m = /^XROM\s+(\d+)\s*,\s*(\d+)$/i.exec(s))) {
+    const a = +m[1], b = +m[2]; if (a > 31 || b > 63) throw 'XROM numbers out of range (0–31, 0–63)';
+    const v = (a << 6) | b; return { bytes: [0xa0 + ((v >> 8) & 7), v & 255] };
+  }
+  if ((m = /^XROM\s+"(.*)"$/i.exec(s))) { const b = asmStr(m[1], 15, 'Name'); return { bytes: [0xf0 + b.length, ...b] }; }
+  if ((m = /^SIZE\s+(\d+)$/i.exec(s))) { const n = +m[1]; if (n > 9999) throw 'SIZE out of range'; return { bytes: [0xf3, 0xf7, n >> 8, n & 255] }; }
+  if ((m = /^XSTR\s+"(.*)"$/i.exec(s))) {
+    const b = asmStr(m[1]); if (!b.length) return { bytes: [0xf2, 0xa7, 0x41] };
+    const out = []; for (let i = 0; i < b.length; i += 13) { const ch = b.slice(i, i + 13); out.push(0xf2 + ch.length, 0xa7, i + 13 < b.length ? 0x49 : 0x41, ...ch); }
+    return { bytes: out };
+  }
+  m = /^(\S+)\s*(.*)$/.exec(s);
+  let name = m[1], rest = m[2];
+  const ar = /^([-+×÷*\/xX])\s+(\S.*)$/.exec(rest);
+  if (ar && /^(STO|RCL)$/i.test(name)) { name += ar[1]; rest = ar[2]; }
+  const cmd = NAMEIDX.get(normName(name));
+  if (cmd === undefined) throw 'Unknown instruction “' + name + '”';
+  const C0 = CMDS[cmd], sym0 = C0.sym; const a = asmArg(rest);
+  const need = () => { if (!a) throw sym0 + ' needs an argument'; };
+  if (cmd === SY('LBL')) {
+    need(); if (a.ind) throw 'LBL cannot be indirect';
+    if (a.t === 'str') { const b = asmStr(a.v, 14, 'Label'); if (!b.length) throw 'Empty label'; return { bytes: [0xc0, 0x00, 0xf1 + b.length, 0x00, ...b] }; }
+    if (a.t === 'num' && a.v <= 14) return { bytes: [0x01 + a.v] };
+    if (a.t === 'stk') throw 'LBL cannot take a stack register';
+    return { bytes: [0xcf, asmSuffix(a, true)] };
+  }
+  if (cmd === SY('GTO') || cmd === SY('XEQ')) {
+    need(); const x = cmd === SY('XEQ');
+    if (a.t === 'str' && !a.ind) { const b = asmStr(a.v, 14, 'Label'); if (!b.length) throw 'Empty label'; return { bytes: [x ? 0x1e : 0x1d, 0xf0 + b.length, ...b] }; }
+    if (a.t === 'str') { const ic = INDCODE.get(cmd); const b = asmStr(a.v, 14, 'Name'); if (!b.length) throw 'Empty name'; return { bytes: [0xf0 + b.length + 1, ic, ...b] }; }
+    if (a.ind) return { bytes: x ? [0xae, asmSuffix(a, false)] : [0xae, asmSuffix({ ...a, ind: false }, false)] };
+    if (!x && a.t === 'num' && a.v <= 14) return { bytes: [0xb1 + a.v, 0x00] };
+    return { bytes: [x ? 0xe0 : 0xd0, 0x00, asmSuffix(a, true)] };
+  }
+  if (cmd === SY('STO') || cmd === SY('RCL')) {
+    need(); const sto = cmd === SY('STO');
+    if (a.t === 'num' && !a.ind && a.v <= 15) return { bytes: [(sto ? 0x30 : 0x20) + a.v] };
+  }
+  if (cmd === SY('FIX') || cmd === SY('SCI') || cmd === SY('ENG')) {
+    need(); if (a.t === 'num' && !a.ind && a.v >= 10) { if (a.v > 11) throw sym0 + ' needs 0–11'; return { bytes: [0xf1, { FIX: 0xd5, SCI: 0xd6, ENG: 0xd7 }[sym0] + (a.v === 11 ? 0x10 : 0)] }; }
+  }
+  if (sym0 === 'END' || sym0 === 'NUMBER' || sym0 === 'STRING' || sym0 === 'SIZE' || sym0 === 'XSTR' || sym0 === 'XROM' || /^(KEY|ASGN)/.test(sym0))
+    throw 'Cannot read this ' + sym0 + ' instruction (see the notation used by the disassembly)';
+  /* normal commands */
+  const kind = C0.arg;
+  if (kind === ARGKIND.NONE) { if (a) throw sym0 + ' takes no argument'; }
+  else {
+    need();
+    if (kind === ARGKIND.NUM9 && !a.ind && a.t === 'num' && a.v > 9) throw sym0 + ' needs 0–9';
+    if (kind === ARGKIND.NUM11 && !a.ind && a.t === 'num' && a.v > 11) throw sym0 + ' needs 0–11';
+    if (kind === ARGKIND.NUM99 && !a.ind && a.t === 'num' && a.v > 99) throw sym0 + ' needs 0–99';
+    if ((kind === ARGKIND.NAMED || kind === ARGKIND.PRGM || kind === ARGKIND.RVAR || kind === ARGKIND.MAT) && !a.ind && a.t !== 'str') throw sym0 + ' needs a name or an IND argument';
+  }
+  let c1 = C0.code1, c2 = C0.code2;
+  if (cmd === SY('INPUT') && a && a.ind && a.t !== 'str') c2 = 0xee;
+  if (a && a.t === 'str') {
+    const sc = a.ind ? INDCODE.get(cmd) : SCODE.get(cmd);
+    if (sc === undefined) throw sym0 + (a.ind ? ' cannot take an IND name' : ' does not take a name');
+    const b = asmStr(a.v, 14, 'Name'); if (!b.length) throw 'Empty name';
+    if (b.length + ((sc & 0x80) ? 1 : 2) > 15) throw 'Name is too long for ' + sym0;
+    return { bytes: (sc & 0x80) ? [0xf0 + b.length + 1, sc, ...b] : [0xf0 + b.length + 2, 0xa7, sc, ...b] };
+  }
+  const out = [];
+  if (c1 !== 0) { if (c1 === 0xf2 && (c2 & 0x80) === 0) out.push(0xf3, 0xa7); else out.push(c1); }
+  else if (c2 === 0) throw sym0 + ' cannot be entered as a program line';
+  out.push(c2);
+  if (a) out.push(asmSuffix(a, false));
+  return { bytes: out };
+}
+/** Cut a trailing comment (`;`, `//` or `@`) off a listing line, ignoring those characters inside "quoted" text. */
+function stripComment(raw) {
+  const isC = (s, i) => s[i] === ';' || s[i] === '@' || (s[i] === '/' && s[i + 1] === '/');
+  let q = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (q) { if (ch === '"') { const n = raw[i + 1]; if (n === undefined || /\s/.test(n) || (isC(raw, i + 1) && raw.indexOf('"', i + 1) < 0)) q = false; } continue; }
+    if (ch === '"') { q = true; continue; }
+    if (isC(raw, i)) return raw.slice(0, i);
+  }
+  return raw;
+}
+/** Assemble a listing. Returns { bytes, errors:[{line,msg,src}], nprogs }. */
+function assembleText(text) {
+  const bytes = [], errors = []; let open = false, nprogs = 0;
+  text.replace(/^﻿/, '').replace(/\r/g, '').split('\n').forEach((raw, k) => {
+    let s = stripComment(raw).trim();
+    if (!s) return;
+    const mm = /^(\d+)(?:\s*[▸►▶▷◆◇•]\s*|\s+)(\S.*)$/.exec(s); if (mm) s = mm[2];
+    if (/^\{.*\}$/.test(s)) return;
+    try {
+      const r = asmLine(s); bytes.push(...r.bytes);
+      if (r.end) { open = false; nprogs++; } else open = true;
+    } catch (e) { errors.push({ line: k + 1, msg: String(e && e.message || e), src: raw.trim() }); }
+  });
+  if (open) { bytes.push(0xc0, 0x00, 0x0d); nprogs++; }
+  return { bytes: Uint8Array.from(bytes), errors, nprogs };
+}
+/** Text listing -> throw-away state (like rawToState). */
+function textToState(templateBuf, text) {
+  const r = assembleText(text);
+  if (r.errors.length) { const e = new Error(r.errors.length + ' line' + (r.errors.length === 1 ? '' : 's') + ' could not be read'); e.errors = r.errors; throw e; }
+  if (!r.bytes.length) throw new Error('No instructions found in this text file.');
+  return rawToState(templateBuf, r.bytes.buffer);
+}
+
 /* 5×8 glyphs (column bitmaps) of the characters needed for the initial display, from Free42's core_display.cc */
 const BLANK_FONT = {"32": [0, 0, 0, 0, 0], "46": [0, 96, 96, 0, 0], "48": [62, 81, 73, 69, 62], "67": [62, 65, 65, 65, 34], "77": [127, 2, 12, 2, 127], "97": [32, 84, 84, 84, 120], "101": [56, 84, 84, 84, 88], "108": [0, 65, 127, 64, 0], "109": [124, 4, 56, 4, 124], "111": [56, 68, 68, 68, 56], "114": [124, 8, 4, 4, 4], "120": [68, 40, 16, 40, 68], "121": [28, 160, 160, 160, 124], "128": [40, 0, 0, 0, 0]};
 /** A pristine Free42 state (default version 59; decimal build), laid out field by field like Free42's own
@@ -1274,7 +1493,7 @@ function writeState(S) {
   return cat(parts);
 }
 
-return { blankState, moveProgram, writeState, encodePhloat, convertVarRaw, serializeValue, analyze, analyzeS, planDelete, applyDelete, parseState, hpstr, insText, VIRTUAL, closure, emptyState, planTransfer, planRemoval, applyTransfer, storedNames };
+return { assembleText, textToState, asmLine, exportRaw, exportText, rawToState, blankState, moveProgram, writeState, encodePhloat, convertVarRaw, serializeValue, analyze, analyzeS, planDelete, applyDelete, parseState, hpstr, insText, VIRTUAL, closure, emptyState, planTransfer, planRemoval, applyTransfer, storedNames };
 } // makeAnalyzer
 
 if (typeof module !== 'undefined' && module.exports) module.exports = makeAnalyzer;
