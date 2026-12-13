@@ -1,0 +1,356 @@
+LBL "PNDCNV"
+@
+@ Phase / frequency noise density converter
+@ Base unit is "Hz^2/Hz" (S_nu)
+@
+@ USAGE
+@   Type a number, press a key: set that value
+@   Press a key without typing: convert to
+@   that unit, or show f / wavelength
+@   Up/down arrows: switch menu page
+@   EXIT: leave the program
+@
+@ MENU PAGES
+@   key   page 1   page 2
+@    1    Hz2      rad2    (Hz^2/Hz, rad^2/Hz)
+@    2    dBc      s2      (dBc/Hz,  s^2/Hz)
+@    3    1/Hz     -
+@    4    -        -
+@    5    MHz      MHz     offset frequency f
+@    6    nm       nm      wavelength (sets f0)
+@
+@ CONVERSIONS (from base unit S_nu)
+@   dBc/Hz   : L(f)  = 10*LOG(S_nu / (2*f^2))
+@   1/Hz     : S_y   = S_nu / f0^2
+@   rad^2/Hz : S_phi = S_nu / f^2
+@   s^2/Hz   : S_x   = S_nu / (2*PI*f*f0)^2
+@   with f0 = c / wavelength
+@
+@ REGISTERS
+@   R01  noise density in Hz^2/Hz
+@   R02  scratch: last typed noise value
+@   R03  offset frequency f in Hz (typed in MHz)
+@   R04  optical frequency f0 in Hz
+@   R05  wavelength in nm
+@
+@ FLAGS
+@   F01  set: a noise value is stored in R01
+@   F02  set: f is stored in R03
+@   F03  set: wavelength / f0 are stored
+@   F22  system flag, set by the calculator when
+@        a number is typed. Set: key stores X.
+@        Clear: key converts or shows a value
+@
+@ ---------- initialisation ----------
+@ forget values from earlier runs
+CLMENU
+CF 01		@ no noise value yet
+CF 02		@ no offset frequency yet
+CF 03		@ no wavelength yet
+	XEQ 30		@ define page 1
+@
+@ ---------- main loop ----------
+@ F22 is preset, so that before anything has been
+@ set, a number already in X can be used as input.
+@ Once any value is stored, F22 is cleared and
+@ only a newly typed number counts as input.
+	LBL 10		@ main menu loop
+	SF 22		@ before any input: take X as it is
+	FS? 01
+		CF 22
+	FS? 02
+		CF 22
+	FS? 03
+		CF 22
+@ STOP waits for a key. A menu key runs its
+@ routine, and RTN comes back to GTO 10.
+	LBL 09		@ page switch enters here, keeps flag 22
+	MENU
+	STOP
+	GTO 10
+@
+@ ---------- page switching ----------
+@ enter the loop at LBL 09 to keep F22, so a
+@ number typed before the arrow still counts
+LBL 20		@ arrow on page 1
+	XEQ 40
+	GTO 09
+LBL 21		@ arrow on page 2
+	XEQ 30
+	GTO 09
+@
+@ ---------- menu definitions ----------
+@ keys 7 and 8 are the up and down arrows
+LBL 30		@ page 1
+	CLMENU
+	"Hz2"
+	KEY 1 XEQ 01
+	"dBc"
+	KEY 2 XEQ 02
+	"1/Hz"
+	KEY 3 XEQ 03
+	KEY 7 GTO 20
+	KEY 8 GTO 20
+	GTO 50
+LBL 40		@ page 2
+	CLMENU
+	"rad2"
+	KEY 1 XEQ 04
+	"s2"
+	KEY 2 XEQ 07
+	KEY 7 GTO 21
+	KEY 8 GTO 21
+LBL 50		@ keys common to both pages
+	"MHz"
+	KEY 5 XEQ 05
+	"nm"
+	KEY 6 XEQ 06
+	KEY 9 GTO 99	@ exit program
+	RTN
+@
+@ ---------- noise value keys ----------
+@ Each key has two branches:
+@  number typed: check it, convert to Hz^2/Hz,
+@    store in R01, set F01, show the typed value
+@  no number: convert R01 to the key's unit
+@ R01 is not changed by a conversion, so there
+@ are no accumulating rounding errors.
+@
+LBL 01		@ Hz^2/Hz button
+	FC? 22
+		GTO 11	@ no number typed -> convert
+	X≤0?
+		GTO 90
+	STO 01		@ already base unit
+	SF 01
+	GTO 31
+LBL 11		@ base unit -> Hz^2/Hz
+	FC? 01
+		GTO 93
+	RCL 01
+LBL 31		@ show Hz^2/Hz
+	CLA
+	ARCL ST X
+	├" Hz^2/Hz"
+	AVIEW
+	RTN
+@
+LBL 02		@ dBc/Hz button
+	FC? 22
+		GTO 12
+	FC? 02
+		GTO 91	@ f is needed
+	STO 02		@ keep typed value for display
+	10
+	÷
+	10↑X
+	RCL× 03
+	RCL× 03
+	2
+	×		@ S_nu = 2 f^2 10^(L/10)
+	STO 01
+	SF 01
+	RCL 02
+	GTO 22
+LBL 12		@ base unit -> dBc/Hz
+	FC? 01
+		GTO 93
+	FC? 02
+		GTO 91
+	RCL 01
+	RCL÷ 03
+	RCL÷ 03
+	2
+	÷
+	LOG
+	10
+	×
+LBL 22		@ show dBc/Hz
+	CLA
+	ARCL ST X
+	├" dBc/Hz"
+	AVIEW
+	RTN
+@
+LBL 03		@ 1/Hz button
+	FC? 22
+		GTO 13
+	X≤0?
+		GTO 90
+	FC? 03
+		GTO 92	@ wavelength is needed
+	STO 02
+	RCL× 04
+	RCL× 04		@ S_nu = S_y f0^2
+	STO 01
+	SF 01
+	RCL 02
+	GTO 23
+LBL 13		@ base unit -> 1/Hz
+	FC? 01
+		GTO 93
+	FC? 03
+		GTO 92
+	RCL 01
+	RCL÷ 04
+	RCL÷ 04
+LBL 23		@ show 1/Hz
+	CLA
+	ARCL ST X
+	├" 1/Hz"
+	AVIEW
+	RTN
+@
+@ ---------- parameter keys ----------
+@ f and wavelength can be changed at any time.
+@ The stored Hz^2/Hz value stays the same.
+@
+LBL 05		@ offset frequency button
+	FC? 22
+		GTO 15	@ no number typed -> show f
+	X≤0?
+		GTO 90
+	1ᴇ6
+	×		@ MHz -> Hz
+	STO 03
+	SF 02
+	1ᴇ6
+	÷
+	GTO 25
+LBL 15
+	FC? 02
+		GTO 91
+	RCL 03
+	1ᴇ6
+	÷
+LBL 25		@ show f
+	"f="
+	ARCL ST X
+	├" MHz"
+	AVIEW
+	RTN
+@
+LBL 06		@ wavelength button
+	FC? 22
+		GTO 16	@ no number typed -> show nm
+	X≤0?
+		GTO 90
+	STO 05
+	299792458	@ speed of light in m/s
+	X<>Y
+	÷
+	1ᴇ-9
+	÷		@ f0 in Hz
+	STO 04
+	SF 03
+	RCL 05
+	GTO 26
+LBL 16
+	FC? 03
+		GTO 92
+	RCL 05
+LBL 26		@ show wavelength
+	"wl="
+	ARCL ST X
+	├" nm"
+	AVIEW
+	RTN
+@
+@ ---------- page 2 noise value keys ----------
+LBL 04		@ rad^2/Hz button
+	FC? 22
+		GTO 14
+	X≤0?
+		GTO 90
+	FC? 02
+		GTO 91
+	STO 02
+	RCL× 03
+	RCL× 03		@ S_nu = S_phi f^2
+	STO 01
+	SF 01
+	RCL 02
+	GTO 24
+LBL 14		@ base unit -> rad^2/Hz
+	FC? 01
+		GTO 93
+	FC? 02
+		GTO 91
+	RCL 01
+	RCL÷ 03
+	RCL÷ 03
+LBL 24		@ show rad^2/Hz
+	CLA
+	ARCL ST X
+	├" rad^2/Hz"
+	AVIEW
+	RTN
+@
+LBL 07		@ s^2/Hz button
+	FC? 22
+		GTO 17
+	X≤0?
+		GTO 90
+	FC? 02
+		GTO 91
+	FC? 03
+		GTO 92
+	STO 02
+	XEQ 60
+	×		@ S_nu = S_x (2 PI f f0)^2
+	STO 01
+	SF 01
+	RCL 02
+	GTO 27
+LBL 17		@ base unit -> s^2/Hz
+	FC? 01
+		GTO 93
+	FC? 02
+		GTO 91
+	FC? 03
+		GTO 92
+	RCL 01
+	XEQ 60
+	÷
+LBL 27		@ show s^2/Hz
+	CLA
+	ARCL ST X
+	├" s^2/Hz"
+	AVIEW
+	RTN
+@
+@ ---------- helper: returns (2 PI f f0)^2 ----------
+@ the previous X moves up to Y
+LBL 60		@ (2 PI f f0)^2
+	PI
+	2
+	×
+	RCL× 03
+	RCL× 04
+	X↑2
+	RTN
+@
+@ ---------- messages ----------
+LBL 90		@ messages
+	"Must be >0"
+	AVIEW
+	RTN
+LBL 91
+	"Set MHz first"
+	AVIEW
+	RTN
+LBL 92
+	"Set nm first"
+	AVIEW
+	RTN
+LBL 93
+	"No value yet"
+	AVIEW
+	RTN
+@
+LBL 99		@ exit program
+	CF 01
+	CF 02
+	CF 03
+	CLMENU
+	EXITALL

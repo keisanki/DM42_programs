@@ -201,6 +201,16 @@ builds up.
 This is the stock plotting program from chapter 10 of the HP-42S Owner´s
 manual for use with, e.g., an HP 82240A printer.
 
+### PNDCNV: Convert phase- and frequency-noise density units
+
+This program is converting between the common phase-noise density (PND) and
+frequency-noise density (FND) units. Supported are `Hz²/Hz`, `dBc/Hz`, `1/Hz`,
+`rad²/Hz` and `s²/Hz`. Additionally, the offset frequency in `MHz` and the
+normalization wavelength in `nm` needs to be provided for some conversions.
+Enter the known numeric value and the softkey corresponding to the initial
+unit. Then press the softkey of the target unit and the converted value will be
+shown. Use the up/down arrow keys to access all possible units.
+
 ### PREFIX: Beautify numerical outputs by proper use of prefix letters
 
 Seeing physical values with unnecessarily large or small exponents is prone to
