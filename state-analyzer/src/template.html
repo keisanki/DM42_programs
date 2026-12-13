@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Free42 / DM42 state analyzer</title>
+<style>
+/*STYLE*/
+</style>
+</head>
+<body>
+<div class="app">
+<aside class="sidebar">
+  <div class="titlerow"><h1>Free42 / DM42 <span style="white-space:nowrap">state analyzer</span></h1><button id="theme" type="button" aria-label="Toggle dark mode"></button></div>
+  <div class="sub">Memory use, programs, variables, registers and dependency graphs. Runs locally in your browser; the file is never uploaded.</div>
+  <label class="btn primary" for="file" style="cursor:pointer">Open .f42 state file(s)…</label>
+  <input id="file" type="file" multiple accept=".f42,.state,*/*" style="position:absolute;opacity:0;width:1px;height:1px">
+  <button id="newstate" type="button">New empty state</button>
+  <button id="download" type="button" title="Write the current state (including any copy/move/delete edits) as a .f42 file">Download state (.f42)</button>
+  <button id="export" type="button">Export analysis (JSON)</button>
+  <div id="drop" class="drop">Or drop one or more state files (<code>*.f42</code>) anywhere on this page</div>
+  <div id="loaderr"></div>
+  <div id="notice"></div>
+  <div id="states" class="states"></div>
+  <div id="chips" class="chips"></div>
+  <div id="warn"></div>
+  <footer>Format knowledge ported from the Free42 source (state version 59: core_globals.cc, core_main.cc). Command tables were generated from core_tables.cc. Memory “payload” figures are a simple model, see the Memory overview tab.</footer>
+</aside>
+<main id="out"></main>
+</div>
+<script>
+/*TABLES*/
+</script>
+<script>
+/*CORE*/
+</script>
+<script>
+</script>
+<script>
+/*APP*/
+</script>
+</body>
+</html>
