@@ -22,6 +22,42 @@ function h(tag, props, ...kids) {
 }
 const fmt = n => Number(n).toLocaleString('en-US');
 const B = n => fmt(n) + ' B';
+/* ---- LCD readout: the HP-42S 5x8 pixel font (F42_TABLES.lcd), drawn as SVG ---- */
+const LCDMAP = (() => { const m = {}; '÷×√∫▒Σ▶π¿≤\n≥≠↵↓→←µ£°ÅÑÄ∠ᴇÆ…␛ÖÜ▒•'.split('').forEach((c, i) => { if (!(c in m)) m[c] = i; }); m['μ'] = 17; return m; })();
+function lcdCode(ch) {
+  const c = ch.charCodeAt(0);
+  if (c >= 32 && c < 127) return c;
+  if (ch in LCDMAP) return LCDMAP[ch];
+  const d = ch.normalize('NFD')[0].charCodeAt(0);
+  return d >= 32 && d < 127 ? d : 63;
+}
+let lcdSeq = 0;
+function lcdBlock(lines, scale, cols, cursor) {
+  const s = scale, W = cols * 6 * s, H = lines.length * 10 * s - 2 * s, id = 'lcdg' + (++lcdSeq);
+  let d = '';
+  lines.forEach((line, li) => {
+    [...line.slice(0, cols)].forEach((ch, ci) => {
+      const g = F42_TABLES.lcd[lcdCode(ch)]; if (!g) return;
+      for (let c = 0; c < 5; c++) for (let r = 0; r < 8; r++) if (g[c] & (1 << r)) d += 'M' + ((ci * 6 + c) * s) + ' ' + ((li * 10 + r) * s) + 'h' + s + 'v' + s + 'h-' + s + 'z';
+    });
+  });
+  const cur = cursor ? '<rect class="cursor" x="' + (cursor[1] * 6 * s) + '" y="' + ((cursor[0] * 10 + 7) * s) + '" width="' + (5 * s) + '" height="' + s + '"/>' : '';
+  const box = h('div', { class: 'lcd', role: 'img', 'aria-label': lines.join('. ') });
+  box.innerHTML = '<svg width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '" aria-hidden="true"><defs><pattern id="' + id + '" width="' + s + '" height="' + s + '" patternUnits="userSpaceOnUse"><rect class="ghost" width="1" height="1"/></pattern></defs><rect width="' + W + '" height="' + H + '" fill="url(#' + id + ')"/><path class="on" d="' + d + '"/>' + cur + '</svg>';
+  return box;
+}
+const lcdFit = (s, n) => s.length > n ? s.slice(0, n - 1) + '…' : s;
+function updateLCD() {
+  const box = $('#lcd'); if (!box) return;
+  let lines;
+  if (!curState) lines = ['Free42 / DM42', 'No state loaded', 'Open a .f42 file'];
+  else {
+    const a = curState.A, np = a.programs.filter(p => p.instrs.length).length, nv = a.mem.variables.count;
+    lines = [lcdFit(curState.name, 21), np + (np === 1 ? ' program  ' : ' programs  ') + nv + (nv === 1 ? ' var' : ' vars'),
+      fmt(a.size) + ' B  v' + a.state.version + (a.state.modified ? '  edited' : '') + (a.warnings.length ? '  !' : '')];
+  }
+  box.replaceChildren(lcdBlock(lines.map(l => lcdFit(l, 21)), 2, 21));
+}
 const pct = (a, b) => (b ? (100 * a / b).toFixed(1) + ' %' : '–');
 function shortNums(t) {
   return t.replace(/-?\d+(?:\.\d+)?(?:ᴇ-?\d+)?/g, tok => {
@@ -94,7 +130,7 @@ function selectState(st) {
   if (curState) curState.tab = curTab;
   curState = st; A = st ? st.A : null;
   renderStateList();
-  if (!st) { $('#out').replaceChildren(h('div', { class: 'empty' }, 'No state loaded. Open or drop one or more .f42 state files, or create a new empty state.')); $('#chips').replaceChildren(); $('#warn').replaceChildren(); return; }
+  if (!st) { $('#out').replaceChildren(h('div', { class: 'empty' }, lcdBlock(['No state loaded', 'Open or drop a .f42 file,', 'or start with an empty state'], 2, 28, [0, 15]))); $('#chips').replaceChildren(); $('#warn').replaceChildren(); return; }
   Object.assign(posCache, st.pos);
   render();
 }
@@ -104,6 +140,7 @@ function removeState(st) {
   if (curState === st) { curState = null; selectState(states[Math.min(i, states.length - 1)] || null); } else renderStateList();
 }
 function renderStateList() {
+  updateLCD();
   const box = $('#states'); if (!box) return;
   box.replaceChildren(h('h3', { text: 'Loaded states (' + states.length + ')' }),
     ...states.map(st => h('div', { class: 'stitem' + (st === curState ? ' cur' : '') },
