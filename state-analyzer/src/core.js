@@ -223,7 +223,7 @@ function decodeStream(r, nprogs) {
   let instStart = r.pos;
   outer:
   while (remaining > 0) {
-    instStart = r.pos;
+    if (!xs.buf || !xs.buf.length) instStart = r.pos;   // a long XSTR arrives in several chunks: keep the first chunk as start
     let b1 = get();
     if (b1 < 0) break;
     let [cmd, flag] = T.hp42tofree42[b1];
@@ -295,7 +295,7 @@ function decodeStream(r, nprogs) {
       remaining--;
       cur = { start: r.pos, instrs: [], nulls: 0 };
     } else {
-      const ins = { off: instStart, len: r.pos - instStart, cmd, arg };
+      const ins = { off: instStart, roff: instStart - cur.start, len: r.pos - instStart, cmd, arg };
       cur.instrs.push(ins);
       xs.buf = [];
     }
@@ -1134,21 +1134,27 @@ function exportText(A, idxs) {
 }
 /** Build a throw-away state (cloned from the template's settings) that holds exactly the programs of a .raw file,
  *  so that the normal transfer machinery can import them. */
-function rawToState(templateBuf, rawBuf) {
+/** Decode raw bytes into program objects (each ends with END; a final program without END gets one). */
+function progsFromRaw(rawBuf) {
   const u8 = new Uint8Array(rawBuf);
   const r = new Reader(u8.slice().buffer); r.allowTail = true;
   const progs = decodeStream(r, Infinity);
   const real = progs.filter(p => p.instrs.length || !p.noEnd);
+  const END = [0xC0, 0x00, 0x0D];
+  const raw = u8.slice();
+  return { progs: real.map(p => ({ instrs: p.instrs, nulls: p.nulls, raw: p.noEnd ? cat([raw.subarray(p.start, p.end), new Uint8Array(END)]) : raw.slice(p.start, p.end),
+    endBytes3: p.noEnd ? 3 : p.end - p.endOff, start: 0, end: 0, endOff: 0 })), tail: progs.some(p => p.noEnd) };
+}
+function rawToState(templateBuf, rawBuf) {
+  const { progs: real, tail } = progsFromRaw(rawBuf);
   if (!real.length) throw new Error('No programs found in this file (is it really a .raw program file?)');
   const S = emptyState(templateBuf);
   const END = [0xC0, 0x00, 0x0D];
-  const raw = u8.slice();
-  S.progs = real.map(p => ({ instrs: p.instrs, nulls: p.nulls, raw: p.noEnd ? cat([raw.subarray(p.start, p.end), new Uint8Array(END)]) : raw.slice(p.start, p.end),
-    endBytes3: p.noEnd ? 3 : p.end - p.endOff, start: 0, end: 0, endOff: 0 }));
+  S.progs = real.slice();
   S.progs.push({ instrs: [], nulls: 0, raw: new Uint8Array(END), start: 0, end: 3, endOff: 0 });
   S.locked = S.progs.map(() => false); S.currentPrgm = 0;
   relayout(S);
-  S.importCount = real.length; S.importTail = progs.some(p => p.noEnd);
+  S.importCount = real.length; S.importTail = tail;
   return S;
 }
 
@@ -1308,19 +1314,27 @@ function stripComment(raw) {
   }
   return raw;
 }
-/** Assemble a listing. Returns { bytes, errors:[{line,msg,src}], nprogs }. */
-function assembleText(text) {
-  const bytes = [], errors = []; let open = false, nprogs = 0;
-  text.replace(/^﻿/, '').replace(/\r/g, '').split('\n').forEach((raw, k) => {
+/** The code lines of a listing: comments, line numbers, headers and blank lines removed. [{ k: file line, code, src }] */
+function listingLines(text) {
+  const out = [];
+  text.replace(/^\uFEFF/, '').replace(/\r/g, '').split('\n').forEach((raw, k) => {
     let s = stripComment(raw).trim();
     if (!s) return;
     const mm = /^(\d+)(?:\s*[▸►▶▷◆◇•]\s*|\s+)(\S.*)$/.exec(s); if (mm) s = mm[2];
     if (/^\{.*\}$/.test(s)) return;
-    try {
-      const r = asmLine(s); bytes.push(...r.bytes);
-      if (r.end) { open = false; nprogs++; } else open = true;
-    } catch (e) { errors.push({ line: k + 1, msg: String(e && e.message || e), src: raw.trim() }); }
+    out.push({ k: k + 1, code: s, src: raw.trim() });
   });
+  return out;
+}
+/** Assemble a listing. Returns { bytes, errors:[{line,msg,src}], nprogs }. */
+function assembleText(text) {
+  const bytes = [], errors = []; let open = false, nprogs = 0;
+  for (const l of listingLines(text)) {
+    try {
+      const r = asmLine(l.code); bytes.push(...r.bytes);
+      if (r.end) { open = false; nprogs++; } else open = true;
+    } catch (e) { errors.push({ line: l.k, msg: String(e && e.message || e), src: l.src }); }
+  }
   if (open) { bytes.push(0xc0, 0x00, 0x0d); nprogs++; }
   return { bytes: Uint8Array.from(bytes), errors, nprogs };
 }
@@ -1330,6 +1344,67 @@ function textToState(templateBuf, text) {
   if (r.errors.length) { const e = new Error(r.errors.length + ' line' + (r.errors.length === 1 ? '' : 's') + ' could not be read'); e.errors = r.errors; throw e; }
   if (!r.bytes.length) throw new Error('No instructions found in this text file.');
   return rawToState(templateBuf, r.bytes.buffer);
+}
+
+
+/* ------------------------------------------------------ program editor */
+/** The program as editable text (one instruction per line, END left out). */
+function programText(S, idx) { if (!S.progs[idx].raw) S.progs[idx].raw = S.u8.slice(S.progs[idx].start, S.progs[idx].end); return S.progs[idx].instrs.map(i => insText(i).replace(/\n/g, '[LF]')); }
+/** Match unchanged lines between two string arrays (common prefix/suffix + LCS of the middle). Returns, for each new line, the old index or -1. */
+function matchLines(oldL, newL) {
+  const n = oldL.length, m = newL.length, map = new Array(m).fill(-1);
+  let a = 0; while (a < n && a < m && oldL[a] === newL[a]) { map[a] = a; a++; }
+  let b = 0; while (b < n - a && b < m - a && oldL[n - 1 - b] === newL[m - 1 - b]) { map[m - 1 - b] = n - 1 - b; b++; }
+  const N = n - a - b, M = m - a - b;
+  if (N > 0 && M > 0 && N * M <= 4e6) {
+    const w = M + 1, L = new Uint16Array((N + 1) * w);
+    for (let i = N - 1; i >= 0; i--) for (let j = M - 1; j >= 0; j--)
+      L[i * w + j] = oldL[a + i] === newL[a + j] ? L[(i + 1) * w + j + 1] + 1 : Math.max(L[(i + 1) * w + j], L[i * w + j + 1]);
+    let i = 0, j = 0;
+    while (i < N && j < M) {
+      if (oldL[a + i] === newL[a + j]) { map[a + j] = a + i; i++; j++; }
+      else if (L[(i + 1) * w + j] >= L[i * w + j + 1]) i++; else j++;
+    }
+  }
+  return map;
+}
+/** Assemble edited text for program idx. Lines that are unchanged keep their exact original bytes; only changed lines are assembled.
+ *  Returns { bytes, errors, nprogs, size, oldToNew }; does not modify S. */
+function assembleEdit(S, idx, text) {
+  const p = S.progs[idx];
+  const oldT = programText(S, idx);  // also makes sure p.raw exists
+  const lines = listingLines(text);
+  const map = matchLines(oldT, lines.map(l => l.code));
+  const bytes = [], errors = []; let open = false, nprogs = 0;
+  const oldToNew = new Array(oldT.length).fill(-1); let newCount = 0;
+  lines.forEach((l, j) => {
+    try {
+      let r;
+      if (map[j] >= 0) { const ins = p.instrs[map[j]]; r = { bytes: p.raw.subarray(ins.roff, ins.roff + ins.len) }; oldToNew[map[j]] = newCount; }
+      else r = asmLine(l.code);
+      for (const b of r.bytes) bytes.push(b);
+      newCount++;
+      if (r.end) { open = false; nprogs++; newCount = 0; } else open = true;
+    } catch (e) { errors.push({ line: l.k, msg: String(e && e.message || e), src: l.src }); }
+  });
+  if (open) { bytes.push(0xc0, 0x00, 0x0d); nprogs++; }
+  if (!errors.length && !nprogs) errors.push({ line: 0, msg: 'The program is empty. Use Delete to remove a program.', src: '' });
+  return { bytes: Uint8Array.from(bytes), errors, nprogs, size: bytes.length, oldToNew, changed: Math.max(map.filter(x => x < 0).length, oldT.length - map.filter(x => x >= 0).length) };
+}
+/** Replace program idx by the program(s) in the assembled bytes. Fixes up the current program, program counter and return stack. */
+function applyEdit(S, idx, bytes, oldToNew) {
+  relayout(S);
+  const { progs: np } = progsFromRaw(bytes); const k = np.length; if (!k) return false;
+  const wasLocked = !!S.locked[idx], shift = k - 1;
+  const newLines = np[0].instrs.length;
+  const mapLine = l => (l <= 0 || !oldToNew) ? l : (oldToNew[l - 1] >= 0 ? oldToNew[l - 1] + 1 : Math.min(l, newLines));
+  S.progs.splice(idx, 1, ...np);
+  S.locked.splice(idx, 1, wasLocked, ...new Array(shift).fill(false));
+  if (S.currentPrgm > idx) S.currentPrgm += shift; else if (S.currentPrgm === idx) S.pcLine = mapLine(S.pcLine);
+  let dirty = false;
+  for (const e of S.rtnStack) { if (e.prgm > idx) { e.prgm += shift; dirty = true; } else if (e.prgm === idx) { e.line = mapLine(e.line); dirty = true; } }
+  if (dirty) S.rtnDirty = true;
+  S.modified = true; relayout(S); return true;
 }
 
 /* 5×8 glyphs (column bitmaps) of the characters needed for the initial display, from Free42's core_display.cc */
@@ -1482,7 +1557,7 @@ function writeState(S) {
     else if (sec.name === 'Variables') parts.push(i4b(S.vars.length), ...S.vars.map(v => v.raw));
     else if (sec.name.startsWith('Variable menu') && S.rtnDirty) {
       const c = orig.slice(); const dv = new DataView(c.buffer, c.byteOffset, c.byteLength);
-      S.rtnStack.forEach((e, i) => dv.setInt32(S.rtnPos - sec.o0 + 8 * i, (e.p & ~0x03ffffff) | (e.prgm & 0x03ffffff), true));
+      S.rtnStack.forEach((e, i) => { dv.setInt32(S.rtnPos - sec.o0 + 8 * i, (e.p & ~0x03ffffff) | (e.prgm & 0x03ffffff), true); dv.setInt32(S.rtnPos - sec.o0 + 8 * i + 4, e.line, true); });
       parts.push(c);
     }
     else if (sec.name.startsWith('Stack') && S.cleanStack) parts.push(serializeStack(S));
@@ -1493,7 +1568,7 @@ function writeState(S) {
   return cat(parts);
 }
 
-return { assembleText, textToState, asmLine, exportRaw, exportText, rawToState, blankState, moveProgram, writeState, encodePhloat, convertVarRaw, serializeValue, analyze, analyzeS, planDelete, applyDelete, parseState, hpstr, insText, VIRTUAL, closure, emptyState, planTransfer, planRemoval, applyTransfer, storedNames };
+return { programText, assembleEdit, applyEdit, assembleText, textToState, asmLine, exportRaw, exportText, rawToState, blankState, moveProgram, writeState, encodePhloat, convertVarRaw, serializeValue, analyze, analyzeS, planDelete, applyDelete, parseState, hpstr, insText, VIRTUAL, closure, emptyState, planTransfer, planRemoval, applyTransfer, storedNames };
 } // makeAnalyzer
 
 if (typeof module !== 'undefined' && module.exports) module.exports = makeAnalyzer;

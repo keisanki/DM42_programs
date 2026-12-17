@@ -33,4 +33,19 @@ const cm = F.assembleText('; a\n// b\n@ c\nLBL "A;B" ; t\n"X//Y" // c\n1.5 @ n\n
 if (cm.errors.length || !Buffer.from(cm.bytes).equals(Buffer.from(cr.bytes))) { bad.push('comment handling'); }
 console.log(n + ' instruction forms checked, ' + bad.length + ' problems; whole-listing round trip ' + (whole ? 'OK' : 'FAILED'));
 bad.slice(0, 20).forEach(b => console.log('  ' + b));
-process.exit(bad.length || !whole ? 1 : 0);
+
+// ---- program editor: unchanged text keeps bytes; edits apply ----
+{
+  const E = F.rawToState(blank, ab(a1.bytes));
+  const txt = F.programText(E, 0);
+  const same = F.assembleEdit(E, 0, txt.join('\n'));
+  const okSame = !same.errors.length && same.changed === 0 && Buffer.from(same.bytes).equals(Buffer.from(a1.bytes.slice(0, same.bytes.length)));
+  const t2 = txt.slice(); t2[1] = 'CLX'; t2.splice(2, 0, 'FIX 04');
+  const ed = F.assembleEdit(E, 0, t2.join('\n'));
+  let okEdit = !ed.errors.length && ed.changed >= 1 && F.applyEdit(E, 0, ed.bytes, ed.oldToNew);
+  okEdit = okEdit && F.programText(E, 0).join('\n') === t2.join('\n');
+  const bad2 = F.assembleEdit(E, 0, 'FOO\nCLX');
+  console.log('editor: unchanged keeps bytes', okSame, '| edit applies', okEdit, '| errors reported', bad2.errors.length === 1);
+  if (!okSame || !okEdit || bad2.errors.length !== 1) process.exitCode = 1;
+}
+if (bad.length || !whole) process.exitCode = 1;

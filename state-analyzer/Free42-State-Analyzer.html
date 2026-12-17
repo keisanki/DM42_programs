@@ -365,6 +365,18 @@ button.tgl[aria-pressed=false]{box-shadow:inset 0 1px 3px rgba(0,0,0,.25)}
 #out select option,dialog select option{background:var(--field);color:var(--field-ink)}
 input[type=checkbox],input[type=radio]{accent-color:var(--ink)}
 
+/* ---- program editor ---- */
+.edwrap{display:grid;grid-template-columns:auto 1fr;border:1px solid color-mix(in srgb,var(--ink) 45%,var(--line));border-radius:4px;background:var(--panel);overflow:hidden;resize:vertical;min-height:160px}
+.edgutter,.edtext{margin:0;font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;tab-size:4;height:100%;box-sizing:border-box;min-height:0}
+.edgutter{padding:8px 8px 22px 10px;text-align:right;color:var(--muted);background:var(--row);border-right:1px solid var(--line);overflow:hidden;user-select:none;min-width:3.2ch}
+.edgutter span{display:inline}.edgutter .bad{color:var(--k-unresolved);font-weight:700}
+.edtext{border:0;padding:8px 10px;resize:none;white-space:pre;overflow:auto;background:transparent;color:var(--ink);width:100%}
+.edtext:focus{outline:2px solid var(--accent);outline-offset:-2px}
+.edstatus{margin:8px 0 4px;font-size:13px}
+.edstatus.err{color:var(--k-unresolved)}
+.ederrs{margin:0 0 8px;padding-left:18px;font-size:12.5px}
+.ederrs .dim{opacity:.7}
+
 </style>
 </head>
 <body>
@@ -618,7 +630,7 @@ function decodeStream(r, nprogs) {
   let instStart = r.pos;
   outer:
   while (remaining > 0) {
-    instStart = r.pos;
+    if (!xs.buf || !xs.buf.length) instStart = r.pos;   // a long XSTR arrives in several chunks: keep the first chunk as start
     let b1 = get();
     if (b1 < 0) break;
     let [cmd, flag] = T.hp42tofree42[b1];
@@ -690,7 +702,7 @@ function decodeStream(r, nprogs) {
       remaining--;
       cur = { start: r.pos, instrs: [], nulls: 0 };
     } else {
-      const ins = { off: instStart, len: r.pos - instStart, cmd, arg };
+      const ins = { off: instStart, roff: instStart - cur.start, len: r.pos - instStart, cmd, arg };
       cur.instrs.push(ins);
       xs.buf = [];
     }
@@ -1529,21 +1541,27 @@ function exportText(A, idxs) {
 }
 /** Build a throw-away state (cloned from the template's settings) that holds exactly the programs of a .raw file,
  *  so that the normal transfer machinery can import them. */
-function rawToState(templateBuf, rawBuf) {
+/** Decode raw bytes into program objects (each ends with END; a final program without END gets one). */
+function progsFromRaw(rawBuf) {
   const u8 = new Uint8Array(rawBuf);
   const r = new Reader(u8.slice().buffer); r.allowTail = true;
   const progs = decodeStream(r, Infinity);
   const real = progs.filter(p => p.instrs.length || !p.noEnd);
+  const END = [0xC0, 0x00, 0x0D];
+  const raw = u8.slice();
+  return { progs: real.map(p => ({ instrs: p.instrs, nulls: p.nulls, raw: p.noEnd ? cat([raw.subarray(p.start, p.end), new Uint8Array(END)]) : raw.slice(p.start, p.end),
+    endBytes3: p.noEnd ? 3 : p.end - p.endOff, start: 0, end: 0, endOff: 0 })), tail: progs.some(p => p.noEnd) };
+}
+function rawToState(templateBuf, rawBuf) {
+  const { progs: real, tail } = progsFromRaw(rawBuf);
   if (!real.length) throw new Error('No programs found in this file (is it really a .raw program file?)');
   const S = emptyState(templateBuf);
   const END = [0xC0, 0x00, 0x0D];
-  const raw = u8.slice();
-  S.progs = real.map(p => ({ instrs: p.instrs, nulls: p.nulls, raw: p.noEnd ? cat([raw.subarray(p.start, p.end), new Uint8Array(END)]) : raw.slice(p.start, p.end),
-    endBytes3: p.noEnd ? 3 : p.end - p.endOff, start: 0, end: 0, endOff: 0 }));
+  S.progs = real.slice();
   S.progs.push({ instrs: [], nulls: 0, raw: new Uint8Array(END), start: 0, end: 3, endOff: 0 });
   S.locked = S.progs.map(() => false); S.currentPrgm = 0;
   relayout(S);
-  S.importCount = real.length; S.importTail = progs.some(p => p.noEnd);
+  S.importCount = real.length; S.importTail = tail;
   return S;
 }
 
@@ -1703,19 +1721,27 @@ function stripComment(raw) {
   }
   return raw;
 }
-/** Assemble a listing. Returns { bytes, errors:[{line,msg,src}], nprogs }. */
-function assembleText(text) {
-  const bytes = [], errors = []; let open = false, nprogs = 0;
-  text.replace(/^﻿/, '').replace(/\r/g, '').split('\n').forEach((raw, k) => {
+/** The code lines of a listing: comments, line numbers, headers and blank lines removed. [{ k: file line, code, src }] */
+function listingLines(text) {
+  const out = [];
+  text.replace(/^\uFEFF/, '').replace(/\r/g, '').split('\n').forEach((raw, k) => {
     let s = stripComment(raw).trim();
     if (!s) return;
     const mm = /^(\d+)(?:\s*[▸►▶▷◆◇•]\s*|\s+)(\S.*)$/.exec(s); if (mm) s = mm[2];
     if (/^\{.*\}$/.test(s)) return;
-    try {
-      const r = asmLine(s); bytes.push(...r.bytes);
-      if (r.end) { open = false; nprogs++; } else open = true;
-    } catch (e) { errors.push({ line: k + 1, msg: String(e && e.message || e), src: raw.trim() }); }
+    out.push({ k: k + 1, code: s, src: raw.trim() });
   });
+  return out;
+}
+/** Assemble a listing. Returns { bytes, errors:[{line,msg,src}], nprogs }. */
+function assembleText(text) {
+  const bytes = [], errors = []; let open = false, nprogs = 0;
+  for (const l of listingLines(text)) {
+    try {
+      const r = asmLine(l.code); bytes.push(...r.bytes);
+      if (r.end) { open = false; nprogs++; } else open = true;
+    } catch (e) { errors.push({ line: l.k, msg: String(e && e.message || e), src: l.src }); }
+  }
   if (open) { bytes.push(0xc0, 0x00, 0x0d); nprogs++; }
   return { bytes: Uint8Array.from(bytes), errors, nprogs };
 }
@@ -1725,6 +1751,67 @@ function textToState(templateBuf, text) {
   if (r.errors.length) { const e = new Error(r.errors.length + ' line' + (r.errors.length === 1 ? '' : 's') + ' could not be read'); e.errors = r.errors; throw e; }
   if (!r.bytes.length) throw new Error('No instructions found in this text file.');
   return rawToState(templateBuf, r.bytes.buffer);
+}
+
+
+/* ------------------------------------------------------ program editor */
+/** The program as editable text (one instruction per line, END left out). */
+function programText(S, idx) { if (!S.progs[idx].raw) S.progs[idx].raw = S.u8.slice(S.progs[idx].start, S.progs[idx].end); return S.progs[idx].instrs.map(i => insText(i).replace(/\n/g, '[LF]')); }
+/** Match unchanged lines between two string arrays (common prefix/suffix + LCS of the middle). Returns, for each new line, the old index or -1. */
+function matchLines(oldL, newL) {
+  const n = oldL.length, m = newL.length, map = new Array(m).fill(-1);
+  let a = 0; while (a < n && a < m && oldL[a] === newL[a]) { map[a] = a; a++; }
+  let b = 0; while (b < n - a && b < m - a && oldL[n - 1 - b] === newL[m - 1 - b]) { map[m - 1 - b] = n - 1 - b; b++; }
+  const N = n - a - b, M = m - a - b;
+  if (N > 0 && M > 0 && N * M <= 4e6) {
+    const w = M + 1, L = new Uint16Array((N + 1) * w);
+    for (let i = N - 1; i >= 0; i--) for (let j = M - 1; j >= 0; j--)
+      L[i * w + j] = oldL[a + i] === newL[a + j] ? L[(i + 1) * w + j + 1] + 1 : Math.max(L[(i + 1) * w + j], L[i * w + j + 1]);
+    let i = 0, j = 0;
+    while (i < N && j < M) {
+      if (oldL[a + i] === newL[a + j]) { map[a + j] = a + i; i++; j++; }
+      else if (L[(i + 1) * w + j] >= L[i * w + j + 1]) i++; else j++;
+    }
+  }
+  return map;
+}
+/** Assemble edited text for program idx. Lines that are unchanged keep their exact original bytes; only changed lines are assembled.
+ *  Returns { bytes, errors, nprogs, size, oldToNew }; does not modify S. */
+function assembleEdit(S, idx, text) {
+  const p = S.progs[idx];
+  const oldT = programText(S, idx);  // also makes sure p.raw exists
+  const lines = listingLines(text);
+  const map = matchLines(oldT, lines.map(l => l.code));
+  const bytes = [], errors = []; let open = false, nprogs = 0;
+  const oldToNew = new Array(oldT.length).fill(-1); let newCount = 0;
+  lines.forEach((l, j) => {
+    try {
+      let r;
+      if (map[j] >= 0) { const ins = p.instrs[map[j]]; r = { bytes: p.raw.subarray(ins.roff, ins.roff + ins.len) }; oldToNew[map[j]] = newCount; }
+      else r = asmLine(l.code);
+      for (const b of r.bytes) bytes.push(b);
+      newCount++;
+      if (r.end) { open = false; nprogs++; newCount = 0; } else open = true;
+    } catch (e) { errors.push({ line: l.k, msg: String(e && e.message || e), src: l.src }); }
+  });
+  if (open) { bytes.push(0xc0, 0x00, 0x0d); nprogs++; }
+  if (!errors.length && !nprogs) errors.push({ line: 0, msg: 'The program is empty. Use Delete to remove a program.', src: '' });
+  return { bytes: Uint8Array.from(bytes), errors, nprogs, size: bytes.length, oldToNew, changed: Math.max(map.filter(x => x < 0).length, oldT.length - map.filter(x => x >= 0).length) };
+}
+/** Replace program idx by the program(s) in the assembled bytes. Fixes up the current program, program counter and return stack. */
+function applyEdit(S, idx, bytes, oldToNew) {
+  relayout(S);
+  const { progs: np } = progsFromRaw(bytes); const k = np.length; if (!k) return false;
+  const wasLocked = !!S.locked[idx], shift = k - 1;
+  const newLines = np[0].instrs.length;
+  const mapLine = l => (l <= 0 || !oldToNew) ? l : (oldToNew[l - 1] >= 0 ? oldToNew[l - 1] + 1 : Math.min(l, newLines));
+  S.progs.splice(idx, 1, ...np);
+  S.locked.splice(idx, 1, wasLocked, ...new Array(shift).fill(false));
+  if (S.currentPrgm > idx) S.currentPrgm += shift; else if (S.currentPrgm === idx) S.pcLine = mapLine(S.pcLine);
+  let dirty = false;
+  for (const e of S.rtnStack) { if (e.prgm > idx) { e.prgm += shift; dirty = true; } else if (e.prgm === idx) { e.line = mapLine(e.line); dirty = true; } }
+  if (dirty) S.rtnDirty = true;
+  S.modified = true; relayout(S); return true;
 }
 
 /* 5×8 glyphs (column bitmaps) of the characters needed for the initial display, from Free42's core_display.cc */
@@ -1877,7 +1964,7 @@ function writeState(S) {
     else if (sec.name === 'Variables') parts.push(i4b(S.vars.length), ...S.vars.map(v => v.raw));
     else if (sec.name.startsWith('Variable menu') && S.rtnDirty) {
       const c = orig.slice(); const dv = new DataView(c.buffer, c.byteOffset, c.byteLength);
-      S.rtnStack.forEach((e, i) => dv.setInt32(S.rtnPos - sec.o0 + 8 * i, (e.p & ~0x03ffffff) | (e.prgm & 0x03ffffff), true));
+      S.rtnStack.forEach((e, i) => { dv.setInt32(S.rtnPos - sec.o0 + 8 * i, (e.p & ~0x03ffffff) | (e.prgm & 0x03ffffff), true); dv.setInt32(S.rtnPos - sec.o0 + 8 * i + 4, e.line, true); });
       parts.push(c);
     }
     else if (sec.name.startsWith('Stack') && S.cleanStack) parts.push(serializeStack(S));
@@ -1888,7 +1975,7 @@ function writeState(S) {
   return cat(parts);
 }
 
-return { assembleText, textToState, asmLine, exportRaw, exportText, rawToState, blankState, moveProgram, writeState, encodePhloat, convertVarRaw, serializeValue, analyze, analyzeS, planDelete, applyDelete, parseState, hpstr, insText, VIRTUAL, closure, emptyState, planTransfer, planRemoval, applyTransfer, storedNames };
+return { programText, assembleEdit, applyEdit, assembleText, textToState, asmLine, exportRaw, exportText, rawToState, blankState, moveProgram, writeState, encodePhloat, convertVarRaw, serializeValue, analyze, analyzeS, planDelete, applyDelete, parseState, hpstr, insText, VIRTUAL, closure, emptyState, planTransfer, planRemoval, applyTransfer, storedNames };
 } // makeAnalyzer
 
 if (typeof module !== 'undefined' && module.exports) module.exports = makeAnalyzer;
@@ -2301,12 +2388,15 @@ function ensureDialog() {
   if (dlgEl) return dlgEl;
   dlgEl = h('dialog', { id: 'dlg', 'aria-labelledby': 'dlgTitle' });
   dlgEl.addEventListener('click', e => { if (e.target === dlgEl) closeDlg(); });
-  dlgEl.addEventListener('close', () => { dlgStack.length = 0; dlgActiveA = null; });
+  dlgEl.addEventListener('close', () => { dlgStack.length = 0; dlgActiveA = null; dlgGuard = null; });
+  dlgEl.addEventListener('cancel', e => { if (dlgGuard && dlgGuard()) e.preventDefault(); });
   document.body.append(dlgEl); return dlgEl;
 }
-function closeDlg() { if (dlgEl && dlgEl.open) dlgEl.close(); dlgStack.length = 0; dlgActiveA = null; }
+let dlgGuard = null;   // set while the program editor holds unsaved changes: returns true to block leaving
+function closeDlg(force) { if (!force && dlgGuard && dlgGuard()) return; if (dlgEl && dlgEl.open) dlgEl.close(); dlgStack.length = 0; dlgActiveA = null; dlgGuard = null; }
 function openWith(a, fn) { dlgActiveA = a; fn(); }
 function pushDlg(builder, after) {
+  if (dlgGuard && dlgGuard()) return;
   const d = ensureDialog(); dlgStack.push({ builder, after, a: dlgActiveA || A }); showTop(); if (!d.open) d.showModal();
   const b = $('.dlg-body', d); if (b) b.scrollTop = 0; if (after) after(d);
 }
@@ -2316,7 +2406,7 @@ function showTop() {
   d.classList.toggle('wide', !!right);
   d.replaceChildren(
     h('div', { class: 'dlg-head' },
-      dlgStack.length > 1 ? h('button', { class: 'dlgback', title: 'Back', onclick: () => { dlgStack.pop(); showTop(); const t = dlgStack[dlgStack.length - 1]; t.after && t.after(d); } }, '‹ Back') : null,
+      dlgStack.length > 1 ? h('button', { class: 'dlgback', title: 'Back', onclick: () => { if (dlgGuard && dlgGuard()) return; dlgStack.pop(); showTop(); const t = dlgStack[dlgStack.length - 1]; t.after && t.after(d); } }, '‹ Back') : null,
       h('div', { class: 'grow' }, h('h2', { id: 'dlgTitle', class: 'mono', text: title }), h('div', { class: 'chips', style: { margin: '6px 0 0' } }, chips || [])),
       h('button', { class: 'dlgclose', 'aria-label': 'Close', title: 'Close (Esc)', onclick: closeDlg }, '✕')),
     right ? h('div', { class: 'dlg-body cols' }, h('div', null, body), h('div', null, right)) : h('div', { class: 'dlg-body' }, body));
@@ -2383,9 +2473,82 @@ function openProgram(i, line) {
       ...sect('Numbered registers (' + regs.size + ')', regs.size ? h('div', null, [...regs].sort((a, b) => a[0] - b[0]).map(([n, o]) =>
         h('span', { class: 'tag' }, h('a', { class: 'xref mono', href: '#', onclick: e => { e.preventDefault(); openReg(n); } }, 'R' + String(n).padStart(2, '0')), ' ' + [...o.modes].join('/') + ' ×' + o.n))) : none()),
     ];
-    const right = sect('Disassembly', h('p', { class: 'note', text: 'Underlined names are links: variables, registers and programs open their dialog; GTO/XEQ jump to the label.' }), lst);
+    const note = h('p', { class: 'note', text: 'Underlined names are links: variables, registers and programs open their dialog; GTO/XEQ jump to the label.' });
+    const holder = h('div', null, note, lst);
+    const stP = states.find(s => s.A === A) || curState;
+    const editBtn = h('button', { disabled: !p.instrs.length, title: p.instrs.length ? 'Change the instructions of this program as text' : 'The final .END. has no code to edit', onclick: () => {
+      editBtn.disabled = true;
+      holder.replaceChildren(programEditor(stP, i, () => {
+        const col = holder.parentElement; return col ? col.clientHeight : 0; }, () => { holder.replaceChildren(note, lst); editBtn.disabled = false; }));
+    } }, 'Edit…');
+    const right = sect('Disassembly', h('div', { class: 'btnrow' }, editBtn), holder);
     return { title: p.display, chips: [chip('Program', '#' + (i + 1)), chip('Bytes', fmt(p.size)), chip('Lines', p.lines)], body, right };
   }, d => { if (line) { const row = $(`.lrow[data-line="${line}"]`, d); if (row) { row.classList.add('flash'); row.scrollIntoView({ block: 'center' }); } } });
+}
+
+/** Text editor for one program. Unchanged lines keep their exact original bytes; Apply replaces the program (undoable). */
+function programEditor(st, i, colH, leave) {
+  const S = st.A.state, p = st.A.programs[i];
+  const orig = F42.programText(S, i).join('\n');
+  const ta = h('textarea', { class: 'edtext', spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off', wrap: 'off', 'aria-label': 'Program text, one instruction per line' });
+  ta.value = orig;
+  const gut = h('pre', { class: 'edgutter', 'aria-hidden': 'true' });
+  const status = h('div', { class: 'edstatus', role: 'status' });
+  const errs = h('ul', { class: 'ederrs' });
+  const applyBtn = h('button', { class: 'primary', title: 'Replace the program (Ctrl+Enter)' }, 'Apply');
+  const dirty = () => ta.value !== orig;
+  let res = null, nagged = false;
+  const drawGutter = bad => {
+    const n = ta.value.split('\n').length;
+    gut.replaceChildren(...Array.from({ length: n }, (_, k) => h('span', { class: bad.has(k + 1) ? 'bad' : '', text: k + 1 + '\n' })));
+    gut.scrollTop = ta.scrollTop;
+  };
+  const goLine = ln => { const L = ta.value.split('\n'); let pos = 0; for (let k = 0; k < ln - 1; k++) pos += L[k].length + 1; ta.focus(); ta.setSelectionRange(pos, pos + (L[ln - 1] || '').length); };
+  function check() {
+    res = F42.assembleEdit(S, i, ta.value);
+    const bad = new Set(res.errors.map(e => e.line));
+    drawGutter(bad);
+    errs.replaceChildren(...res.errors.slice(0, 8).map(e => h('li', null, ...(e.line ? [h('a', { href: '#', class: 'xref', onclick: ev => { ev.preventDefault(); goLine(e.line); } }, 'Line ' + e.line), ': '] : []), e.msg, ...(e.src ? [h('span', { class: 'mono dim', text: '   ' + e.src })] : []))),
+      ...(res.errors.length > 8 ? [h('li', { class: 'note', text: '… and ' + (res.errors.length - 8) + ' more' })] : []));
+    const oldB = p.size, newB = res.bytes.length, d = newB - oldB;
+    const same = !res.errors.length && res.changed === 0 && res.nprogs === 1;
+    if (res.errors.length) status.textContent = res.errors.length + ' problem' + (res.errors.length === 1 ? '' : 's') + ' — nothing can be applied until they are fixed.';
+    else if (same) status.textContent = dirty() ? 'Only comments or spacing changed; the code is identical.' : 'No changes yet.';
+    else status.textContent = res.changed + ' line' + (res.changed === 1 ? '' : 's') + ' changed. ' + fmt(oldB) + ' → ' + fmt(newB) + ' bytes (' + (d >= 0 ? '+' : '−') + Math.abs(d) + ')' + (res.nprogs > 1 ? ' — splits into ' + res.nprogs + ' programs.' : '.');
+    applyBtn.disabled = !!res.errors.length || same;
+    status.classList.toggle('err', !!res.errors.length);
+  }
+  let timer = null;
+  ta.addEventListener('input', () => { nagged = false; clearTimeout(timer); timer = setTimeout(check, 150); });
+  ta.addEventListener('scroll', () => { gut.scrollTop = ta.scrollTop; });
+  ta.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); apply(); } });
+  const stopEditing = () => { dlgGuard = null; leave(); };
+  dlgGuard = () => { if (!dirty()) return false; status.textContent = 'You have unsaved changes. Apply them or press Cancel first.'; status.classList.add('err'); return true; };
+  function apply() {
+    clearTimeout(timer); check(); if (applyBtn.disabled) return;
+    const snap = structuredClone(S), before = st.A, e = res, name = p.display;
+    if (!F42.applyEdit(S, i, e.bytes, e.oldToNew)) return;
+    dlgGuard = null;
+    reanalyze(st); renderStateList(); render();
+    const undo = () => { st.A = before; st.A.state = snap; reanalyze(st); renderStateList(); render(); };
+    notify('Program ' + name + ' updated (' + e.changed + ' line' + (e.changed === 1 ? '' : 's') + ' changed).', undo);
+    const k = Math.min(i, st.A.programs.length - 1);
+    if (st === curState) openProgram(k); else openWith(st.A, () => openProgram(k));
+  }
+  applyBtn.addEventListener('click', apply);
+  const edw = h('div', { class: 'edwrap' }, gut, ta);
+  const wrap = h('div', null,
+    h('p', { class: 'note', text: 'One instruction per line, in the notation of the disassembly. Line numbers, comments (; // @) and indentation are ignored. Lines you do not touch keep their exact bytes. An END line starts a new program.' }),
+    edw, status, errs,
+    h('div', { class: 'btnrow' }, applyBtn,
+      h('button', { onclick: () => { ta.value = orig; check(); ta.focus(); } }, 'Revert'),
+      h('button', { onclick: stopEditing }, 'Cancel')));
+  check();
+  // initial height: what the disassembly list shows, i.e. the visible column minus the editor's own note, status and buttons
+  edw.style.height = '300px';
+  queueMicrotask(() => { const H = colH(); if (H) edw.style.height = Math.max(200, H - (wrap.offsetHeight - 300) - 150) + 'px'; });
+  setTimeout(() => ta.focus(), 0);
+  return wrap;
 }
 
 /** Full, untruncated rendering of a stored value; matrices become a grid inside a scrollable box. */

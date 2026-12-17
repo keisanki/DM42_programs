@@ -49,12 +49,15 @@ function ensureDialog() {
   if (dlgEl) return dlgEl;
   dlgEl = h('dialog', { id: 'dlg', 'aria-labelledby': 'dlgTitle' });
   dlgEl.addEventListener('click', e => { if (e.target === dlgEl) closeDlg(); });
-  dlgEl.addEventListener('close', () => { dlgStack.length = 0; dlgActiveA = null; });
+  dlgEl.addEventListener('close', () => { dlgStack.length = 0; dlgActiveA = null; dlgGuard = null; });
+  dlgEl.addEventListener('cancel', e => { if (dlgGuard && dlgGuard()) e.preventDefault(); });
   document.body.append(dlgEl); return dlgEl;
 }
-function closeDlg() { if (dlgEl && dlgEl.open) dlgEl.close(); dlgStack.length = 0; dlgActiveA = null; }
+let dlgGuard = null;   // set while the program editor holds unsaved changes: returns true to block leaving
+function closeDlg(force) { if (!force && dlgGuard && dlgGuard()) return; if (dlgEl && dlgEl.open) dlgEl.close(); dlgStack.length = 0; dlgActiveA = null; dlgGuard = null; }
 function openWith(a, fn) { dlgActiveA = a; fn(); }
 function pushDlg(builder, after) {
+  if (dlgGuard && dlgGuard()) return;
   const d = ensureDialog(); dlgStack.push({ builder, after, a: dlgActiveA || A }); showTop(); if (!d.open) d.showModal();
   const b = $('.dlg-body', d); if (b) b.scrollTop = 0; if (after) after(d);
 }
@@ -64,7 +67,7 @@ function showTop() {
   d.classList.toggle('wide', !!right);
   d.replaceChildren(
     h('div', { class: 'dlg-head' },
-      dlgStack.length > 1 ? h('button', { class: 'dlgback', title: 'Back', onclick: () => { dlgStack.pop(); showTop(); const t = dlgStack[dlgStack.length - 1]; t.after && t.after(d); } }, '‹ Back') : null,
+      dlgStack.length > 1 ? h('button', { class: 'dlgback', title: 'Back', onclick: () => { if (dlgGuard && dlgGuard()) return; dlgStack.pop(); showTop(); const t = dlgStack[dlgStack.length - 1]; t.after && t.after(d); } }, '‹ Back') : null,
       h('div', { class: 'grow' }, h('h2', { id: 'dlgTitle', class: 'mono', text: title }), h('div', { class: 'chips', style: { margin: '6px 0 0' } }, chips || [])),
       h('button', { class: 'dlgclose', 'aria-label': 'Close', title: 'Close (Esc)', onclick: closeDlg }, '✕')),
     right ? h('div', { class: 'dlg-body cols' }, h('div', null, body), h('div', null, right)) : h('div', { class: 'dlg-body' }, body));
@@ -131,9 +134,82 @@ function openProgram(i, line) {
       ...sect('Numbered registers (' + regs.size + ')', regs.size ? h('div', null, [...regs].sort((a, b) => a[0] - b[0]).map(([n, o]) =>
         h('span', { class: 'tag' }, h('a', { class: 'xref mono', href: '#', onclick: e => { e.preventDefault(); openReg(n); } }, 'R' + String(n).padStart(2, '0')), ' ' + [...o.modes].join('/') + ' ×' + o.n))) : none()),
     ];
-    const right = sect('Disassembly', h('p', { class: 'note', text: 'Underlined names are links: variables, registers and programs open their dialog; GTO/XEQ jump to the label.' }), lst);
+    const note = h('p', { class: 'note', text: 'Underlined names are links: variables, registers and programs open their dialog; GTO/XEQ jump to the label.' });
+    const holder = h('div', null, note, lst);
+    const stP = states.find(s => s.A === A) || curState;
+    const editBtn = h('button', { disabled: !p.instrs.length, title: p.instrs.length ? 'Change the instructions of this program as text' : 'The final .END. has no code to edit', onclick: () => {
+      editBtn.disabled = true;
+      holder.replaceChildren(programEditor(stP, i, () => {
+        const col = holder.parentElement; return col ? col.clientHeight : 0; }, () => { holder.replaceChildren(note, lst); editBtn.disabled = false; }));
+    } }, 'Edit…');
+    const right = sect('Disassembly', h('div', { class: 'btnrow' }, editBtn), holder);
     return { title: p.display, chips: [chip('Program', '#' + (i + 1)), chip('Bytes', fmt(p.size)), chip('Lines', p.lines)], body, right };
   }, d => { if (line) { const row = $(`.lrow[data-line="${line}"]`, d); if (row) { row.classList.add('flash'); row.scrollIntoView({ block: 'center' }); } } });
+}
+
+/** Text editor for one program. Unchanged lines keep their exact original bytes; Apply replaces the program (undoable). */
+function programEditor(st, i, colH, leave) {
+  const S = st.A.state, p = st.A.programs[i];
+  const orig = F42.programText(S, i).join('\n');
+  const ta = h('textarea', { class: 'edtext', spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off', wrap: 'off', 'aria-label': 'Program text, one instruction per line' });
+  ta.value = orig;
+  const gut = h('pre', { class: 'edgutter', 'aria-hidden': 'true' });
+  const status = h('div', { class: 'edstatus', role: 'status' });
+  const errs = h('ul', { class: 'ederrs' });
+  const applyBtn = h('button', { class: 'primary', title: 'Replace the program (Ctrl+Enter)' }, 'Apply');
+  const dirty = () => ta.value !== orig;
+  let res = null, nagged = false;
+  const drawGutter = bad => {
+    const n = ta.value.split('\n').length;
+    gut.replaceChildren(...Array.from({ length: n }, (_, k) => h('span', { class: bad.has(k + 1) ? 'bad' : '', text: k + 1 + '\n' })));
+    gut.scrollTop = ta.scrollTop;
+  };
+  const goLine = ln => { const L = ta.value.split('\n'); let pos = 0; for (let k = 0; k < ln - 1; k++) pos += L[k].length + 1; ta.focus(); ta.setSelectionRange(pos, pos + (L[ln - 1] || '').length); };
+  function check() {
+    res = F42.assembleEdit(S, i, ta.value);
+    const bad = new Set(res.errors.map(e => e.line));
+    drawGutter(bad);
+    errs.replaceChildren(...res.errors.slice(0, 8).map(e => h('li', null, ...(e.line ? [h('a', { href: '#', class: 'xref', onclick: ev => { ev.preventDefault(); goLine(e.line); } }, 'Line ' + e.line), ': '] : []), e.msg, ...(e.src ? [h('span', { class: 'mono dim', text: '   ' + e.src })] : []))),
+      ...(res.errors.length > 8 ? [h('li', { class: 'note', text: '… and ' + (res.errors.length - 8) + ' more' })] : []));
+    const oldB = p.size, newB = res.bytes.length, d = newB - oldB;
+    const same = !res.errors.length && res.changed === 0 && res.nprogs === 1;
+    if (res.errors.length) status.textContent = res.errors.length + ' problem' + (res.errors.length === 1 ? '' : 's') + ' — nothing can be applied until they are fixed.';
+    else if (same) status.textContent = dirty() ? 'Only comments or spacing changed; the code is identical.' : 'No changes yet.';
+    else status.textContent = res.changed + ' line' + (res.changed === 1 ? '' : 's') + ' changed. ' + fmt(oldB) + ' → ' + fmt(newB) + ' bytes (' + (d >= 0 ? '+' : '−') + Math.abs(d) + ')' + (res.nprogs > 1 ? ' — splits into ' + res.nprogs + ' programs.' : '.');
+    applyBtn.disabled = !!res.errors.length || same;
+    status.classList.toggle('err', !!res.errors.length);
+  }
+  let timer = null;
+  ta.addEventListener('input', () => { nagged = false; clearTimeout(timer); timer = setTimeout(check, 150); });
+  ta.addEventListener('scroll', () => { gut.scrollTop = ta.scrollTop; });
+  ta.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); apply(); } });
+  const stopEditing = () => { dlgGuard = null; leave(); };
+  dlgGuard = () => { if (!dirty()) return false; status.textContent = 'You have unsaved changes. Apply them or press Cancel first.'; status.classList.add('err'); return true; };
+  function apply() {
+    clearTimeout(timer); check(); if (applyBtn.disabled) return;
+    const snap = structuredClone(S), before = st.A, e = res, name = p.display;
+    if (!F42.applyEdit(S, i, e.bytes, e.oldToNew)) return;
+    dlgGuard = null;
+    reanalyze(st); renderStateList(); render();
+    const undo = () => { st.A = before; st.A.state = snap; reanalyze(st); renderStateList(); render(); };
+    notify('Program ' + name + ' updated (' + e.changed + ' line' + (e.changed === 1 ? '' : 's') + ' changed).', undo);
+    const k = Math.min(i, st.A.programs.length - 1);
+    if (st === curState) openProgram(k); else openWith(st.A, () => openProgram(k));
+  }
+  applyBtn.addEventListener('click', apply);
+  const edw = h('div', { class: 'edwrap' }, gut, ta);
+  const wrap = h('div', null,
+    h('p', { class: 'note', text: 'One instruction per line, in the notation of the disassembly. Line numbers, comments (; // @) and indentation are ignored. Lines you do not touch keep their exact bytes. An END line starts a new program.' }),
+    edw, status, errs,
+    h('div', { class: 'btnrow' }, applyBtn,
+      h('button', { onclick: () => { ta.value = orig; check(); ta.focus(); } }, 'Revert'),
+      h('button', { onclick: stopEditing }, 'Cancel')));
+  check();
+  // initial height: what the disassembly list shows, i.e. the visible column minus the editor's own note, status and buttons
+  edw.style.height = '300px';
+  queueMicrotask(() => { const H = colH(); if (H) edw.style.height = Math.max(200, H - (wrap.offsetHeight - 300) - 150) + 'px'; });
+  setTimeout(() => ta.focus(), 0);
+  return wrap;
 }
 
 /** Full, untruncated rendering of a stored value; matrices become a grid inside a scrollable box. */
